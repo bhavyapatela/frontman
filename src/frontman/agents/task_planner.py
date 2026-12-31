@@ -1,17 +1,20 @@
 from collections import deque
-from datetime import UTC, datetime
 
 from pydantic import BaseModel
 
+from frontman.agents.base import BaseAgent
+from frontman.agents.context import ContextManager
 from frontman.agents.contracts import (
-    AgentExecutionMetadata,
+    AgentError,
     AgentRole,
     AgentStatus,
+    ErrorCategory,
     TaskDraft,
     TaskPlannerInput,
     TaskPlannerOutput,
 )
-from frontman.llm.contracts import LLMMessage, LLMRequest, MessageRole
+from frontman.llm.budget import BudgetedLLMClient
+from frontman.llm.contracts import LLMMessage, MessageRole
 from frontman.llm.provider import LLMProvider
 
 __all__ = [
@@ -78,40 +81,66 @@ def validate_task_dag(tasks: list[TaskDraft]) -> list[str]:
     return errors
 
 
-class TaskPlannerAgent:
-    def __init__(self, llm: LLMProvider) -> None:
-        self._llm = llm
+class TaskPlannerAgent(BaseAgent):
+    def __init__(
+        self,
+        llm: LLMProvider | BudgetedLLMClient,
+        *,
+        max_repairs: int = 1,
+        context_manager: ContextManager | None = None,
+    ) -> None:
+        super().__init__(
+            AgentRole.TASK_PLANNER,
+            llm,
+            max_repairs=max_repairs,
+            context_manager=context_manager,
+        )
 
     async def run(self, agent_input: TaskPlannerInput) -> TaskPlannerOutput:
-        started_at = datetime.now(UTC)
-        prompt = f"Instructions: {agent_input.instructions}"
+        prompt_parts = [f"Instructions: {agent_input.instructions}"]
         if agent_input.feedback:
-            prompt += f"\nFeedback: {agent_input.feedback}"
+            prompt_parts.append(f"Feedback: {agent_input.feedback}")
+        context_block = self.format_context(agent_input.context)
+        if context_block:
+            prompt_parts.append(context_block)
 
-        response = await self._llm.complete(
-            LLMRequest(
-                messages=[
-                    LLMMessage(
-                        role=MessageRole.SYSTEM,
-                        content=(
-                            "You are FRONTMAN TaskPlanner. Return JSON matching _TaskPlanPayload."
-                        ),
-                    ),
-                    LLMMessage(role=MessageRole.USER, content=prompt),
-                ],
-                response_schema=_TaskPlanPayload,
-            )
+        outcome = await self.invoke_structured(
+            messages=[
+                LLMMessage(
+                    role=MessageRole.SYSTEM,
+                    content="You are FRONTMAN TaskPlanner. Return JSON matching _TaskPlanPayload.",
+                ),
+                LLMMessage(role=MessageRole.USER, content="\n".join(prompt_parts)),
+            ],
+            response_schema=_TaskPlanPayload,
+            context=agent_input.context,
         )
-        assert isinstance(response.parsed, _TaskPlanPayload)
+        if outcome.error is not None or outcome.parsed is None:
+            return TaskPlannerOutput(
+                status=AgentStatus.FAILED,
+                metadata=outcome.metadata,
+                errors=[outcome.error] if outcome.error is not None else [],
+            )
+
+        tasks = outcome.parsed.tasks
+        dag_errors = validate_task_dag(tasks)
+        if dag_errors:
+            return TaskPlannerOutput(
+                status=AgentStatus.FAILED,
+                metadata=outcome.metadata,
+                errors=[
+                    AgentError(
+                        category=ErrorCategory.INVALID_OUTPUT,
+                        message="; ".join(dag_errors),
+                        recoverable=True,
+                        details={"dag_errors": dag_errors},
+                    )
+                ],
+                tasks=tasks,
+            )
+
         return TaskPlannerOutput(
             status=AgentStatus.SUCCEEDED,
-            metadata=AgentExecutionMetadata(
-                agent_role=AgentRole.PLANNER,
-                started_at=started_at,
-                completed_at=datetime.now(UTC),
-                model=response.model,
-                prompt_tokens=response.prompt_tokens,
-                completion_tokens=response.completion_tokens,
-            ),
-            tasks=response.parsed.tasks,
+            metadata=outcome.metadata,
+            tasks=tasks,
         )
