@@ -73,6 +73,58 @@ class GitWorktreeManager:
         args.append(str(info.path))
         self._run_git(repo_root, args)
 
+    def list_worktrees(self, repo_root: Path) -> list[WorktreeInfo]:
+        output = self._run_git(repo_root, ["worktree", "list", "--porcelain"]).stdout
+        worktrees: list[WorktreeInfo] = []
+        current_path: Path | None = None
+        current_head: str | None = None
+        current_branch: str = ""
+
+        def _flush() -> None:
+            nonlocal current_path, current_head, current_branch
+            if current_path is None:
+                return
+            branch_name = current_branch or "HEAD"
+            if branch_name.startswith("frontman/task-"):
+                task_id = branch_name[len("frontman/task-") :]
+            else:
+                task_id = current_path.name
+            is_dirty = False
+            if current_path.is_dir():
+                status = self._run_git(current_path, ["status", "--porcelain"]).stdout.strip()
+                is_dirty = bool(status)
+            worktrees.append(
+                WorktreeInfo(
+                    task_id=task_id,
+                    branch_name=branch_name,
+                    path=current_path.resolve(),
+                    is_dirty=is_dirty,
+                    head_commit=current_head,
+                )
+            )
+            current_path = None
+            current_head = None
+            current_branch = ""
+
+        for raw_line in output.splitlines():
+            line = raw_line.strip()
+            if not line:
+                _flush()
+                continue
+            if line.startswith("worktree "):
+                current_path = Path(line[len("worktree ") :].strip())
+            elif line.startswith("HEAD "):
+                current_head = line[len("HEAD ") :].strip() or None
+            elif line.startswith("branch "):
+                ref = line[len("branch ") :].strip()
+                if ref.startswith("refs/heads/"):
+                    current_branch = ref[len("refs/heads/") :]
+                else:
+                    current_branch = ref
+
+        _flush()
+        return worktrees
+
     def ensure_integration_branch(
         self,
         repo_root: Path,
