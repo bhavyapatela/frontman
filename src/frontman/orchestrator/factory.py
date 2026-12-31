@@ -1,6 +1,7 @@
 import hashlib
 import hmac
 import json
+import subprocess
 import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -66,7 +67,7 @@ from frontman.security.audit import SecurityAuditService
 from frontman.verification.runner import VerificationRunner
 from frontman.workspace.manager import WorkspaceManager
 from frontman.workspace.runner import CommandRunner
-from frontman.workspace.worktree import GitWorktreeManager
+from frontman.workspace.worktree import GitWorktreeManager, WorktreeError
 
 
 class ProjectSummary(BaseModel):
@@ -124,6 +125,30 @@ class CheckpointSummary(BaseModel):
     stage: str
     checksum: str
     created_at: datetime
+
+
+class VerificationEvidenceSummary(BaseModel):
+    artifact_id: uuid.UUID
+    version: int
+    checksum: str
+    integrity_valid: bool
+    decision: str
+    summary: str
+    checks: list[dict[str, Any]] = Field(default_factory=list)
+    missing_capabilities: list[str] = Field(default_factory=list)
+    created_at: datetime
+
+
+class TaskDiffSummary(BaseModel):
+    task_id: uuid.UUID
+    project_id: uuid.UUID
+    branch_name: str
+    worktree_path: Path
+    base_branch: str
+    changed_files: list[str] = Field(default_factory=list)
+    diff_stat: str = ""
+    patch: str = ""
+    truncated: bool = False
 
 
 class TokenUsageSummary(BaseModel):
@@ -973,6 +998,294 @@ class FactoryOrchestrator:
                 )
                 for cp in checkpoints
             ]
+
+    @staticmethod
+    def _parse_verification_payload(
+        content: str,
+    ) -> tuple[str, str, list[dict[str, Any]], list[str]]:
+        try:
+            raw_payload = json.loads(content)
+        except json.JSONDecodeError:
+            return "UNKNOWN", "Malformed verification evidence payload.", [], []
+        if not isinstance(raw_payload, dict):
+            return "UNKNOWN", "Malformed verification evidence payload.", [], []
+
+        decision = str(raw_payload.get("decision") or "UNKNOWN")
+        nested = raw_payload.get("evidence_payload")
+        evidence_payload: dict[str, Any] = nested if isinstance(nested, dict) else {}
+
+        raw_checks = raw_payload.get("checks")
+        if not isinstance(raw_checks, list):
+            raw_checks = evidence_payload.get("checks")
+
+        checks: list[dict[str, Any]] = []
+        if isinstance(raw_checks, list):
+            checks = [dict(c) for c in raw_checks if isinstance(c, dict)]
+        else:
+            raw_findings = raw_payload.get("findings")
+            if isinstance(raw_findings, list):
+                for finding in raw_findings:
+                    if isinstance(finding, dict):
+                        msg = str(finding.get("message") or "")
+                        name_part, _, rest = msg.partition(":")
+                        check_name = name_part.strip() or "check"
+                        status_val = rest.strip() or str(finding.get("severity") or "info")
+                        checks.append(
+                            {
+                                "name": check_name,
+                                "status": status_val,
+                                "severity": str(finding.get("severity") or "info"),
+                                "message": msg,
+                            }
+                        )
+            elif isinstance(raw_payload.get("failed_checks"), list):
+                checks = [
+                    {"name": str(name), "status": "failed"} for name in raw_payload["failed_checks"]
+                ]
+
+        raw_missing = raw_payload.get("missing_capabilities")
+        if not isinstance(raw_missing, list):
+            raw_missing = evidence_payload.get("missing_capabilities")
+        missing_capabilities = (
+            [str(item) for item in raw_missing] if isinstance(raw_missing, list) else []
+        )
+
+        summary_val = (
+            raw_payload.get("evidence_summary")
+            or raw_payload.get("summary")
+            or evidence_payload.get("summary")
+        )
+        if isinstance(summary_val, str) and summary_val.strip():
+            summary = summary_val.strip()
+        else:
+            ref_summaries: list[str] = []
+            raw_refs = raw_payload.get("evidence_refs")
+            if isinstance(raw_refs, list):
+                for ref in raw_refs:
+                    if isinstance(ref, dict) and isinstance(ref.get("summary"), str):
+                        if ref["summary"].strip():
+                            ref_summaries.append(ref["summary"].strip())
+            if ref_summaries:
+                summary = "; ".join(ref_summaries)
+            elif checks:
+                summary = "; ".join(
+                    f"{c.get('name', 'check')}={c.get('status', 'unknown')}" for c in checks
+                )
+            else:
+                summary = f"Verification decision: {decision}"
+
+        return decision, summary, checks, missing_capabilities
+
+    def list_verification_evidence(
+        self,
+        project_id: uuid.UUID,
+    ) -> list[VerificationEvidenceSummary]:
+        with self._session() as session:
+            self._require_project(session, project_id)
+            artifacts = self._artifact_service.list_artifacts(
+                session,
+                project_id,
+                artifact_type=ArtifactType.VERIFICATION_EVIDENCE,
+            )
+            results: list[VerificationEvidenceSummary] = []
+            for art in artifacts:
+                decision, summary, checks, missing = self._parse_verification_payload(art.content)
+                results.append(
+                    VerificationEvidenceSummary(
+                        artifact_id=art.id,
+                        version=art.version,
+                        checksum=art.checksum,
+                        integrity_valid=self._artifact_service.verify_integrity(art),
+                        decision=decision,
+                        summary=summary,
+                        checks=checks,
+                        missing_capabilities=missing,
+                        created_at=art.created_at or self._utcnow(),
+                    )
+                )
+            return results
+
+    @staticmethod
+    def _run_git(cwd: Path, args: list[str]) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            ["git", *args],
+            cwd=str(cwd),
+            capture_output=True,
+            text=True,
+            shell=False,
+            check=False,
+        )
+
+    def _compute_task_diff_fallback(
+        self,
+        *,
+        repo_root: Path,
+        project_id: uuid.UUID,
+        task_id: uuid.UUID,
+        base_branch: str,
+        max_chars: int = 20_000,
+    ) -> TaskDiffSummary:
+        if not repo_root.is_dir():
+            raise WorkflowError(
+                f"Repository path does not exist for project {project_id}: {repo_root}",
+                code="TASK_WORKTREE_NOT_FOUND",
+                context={"project_id": str(project_id), "task_id": str(task_id)},
+            )
+
+        resolved_base = base_branch
+        base_check = self._run_git(repo_root, ["rev-parse", "--verify", resolved_base])
+        if base_check.returncode != 0:
+            if resolved_base != "main":
+                main_check = self._run_git(repo_root, ["rev-parse", "--verify", "main"])
+                if main_check.returncode == 0:
+                    resolved_base = "main"
+                else:
+                    raise WorkflowError(
+                        f"Base branch '{base_branch}' and fallback 'main' do not exist.",
+                        code="TASK_WORKTREE_NOT_FOUND",
+                        context={"project_id": str(project_id), "task_id": str(task_id)},
+                    )
+            else:
+                raise WorkflowError(
+                    f"Base branch '{base_branch}' does not exist.",
+                    code="TASK_WORKTREE_NOT_FOUND",
+                    context={"project_id": str(project_id), "task_id": str(task_id)},
+                )
+
+        task_key = str(task_id)
+        branch_name = self._worktree_mgr.branch_name_for(task_key)
+        worktree_path = self._worktree_mgr.worktree_path_for(repo_root, task_key)
+        has_worktree = False
+        try:
+            wt_info = self._worktree_mgr.inspect_worktree(repo_root, task_key)
+            branch_name = wt_info.branch_name
+            worktree_path = wt_info.path
+            has_worktree = True
+        except WorktreeError as exc:
+            ref_proc = self._run_git(
+                repo_root, ["show-ref", "--verify", "--quiet", f"refs/heads/{branch_name}"]
+            )
+            if ref_proc.returncode != 0:
+                raise WorkflowError(
+                    str(exc),
+                    code="TASK_WORKTREE_NOT_FOUND",
+                    context={"project_id": str(project_id), "task_id": str(task_id)},
+                ) from exc
+
+        changed_files: list[str] = []
+        seen_files: set[str] = set()
+
+        def _add_file(path_str: str) -> None:
+            cleaned = path_str.strip()
+            if cleaned and cleaned not in seen_files:
+                seen_files.add(cleaned)
+                changed_files.append(cleaned)
+
+        diff_cwd = worktree_path if has_worktree else repo_root
+        diff_target = "HEAD" if has_worktree else branch_name
+        names_proc = self._run_git(
+            diff_cwd, ["diff", "--name-only", f"{resolved_base}...{diff_target}"]
+        )
+        if names_proc.returncode == 0:
+            for line in names_proc.stdout.splitlines():
+                _add_file(line)
+
+        stat_proc = self._run_git(diff_cwd, ["diff", "--stat", f"{resolved_base}...{diff_target}"])
+        stat_parts: list[str] = []
+        if stat_proc.returncode == 0 and stat_proc.stdout.strip():
+            stat_parts.append(stat_proc.stdout.strip())
+
+        patch_proc = self._run_git(diff_cwd, ["diff", f"{resolved_base}...{diff_target}"])
+        patch_parts: list[str] = []
+        if patch_proc.returncode == 0 and patch_proc.stdout:
+            patch_parts.append(patch_proc.stdout)
+
+        if has_worktree:
+            wt_names = self._run_git(worktree_path, ["diff", "--name-only", "HEAD"])
+            if wt_names.returncode == 0:
+                for line in wt_names.stdout.splitlines():
+                    _add_file(line)
+            wt_stat = self._run_git(worktree_path, ["diff", "--stat", "HEAD"])
+            if wt_stat.returncode == 0 and wt_stat.stdout.strip():
+                stat_parts.append(wt_stat.stdout.strip())
+            wt_patch = self._run_git(worktree_path, ["diff", "HEAD"])
+            if wt_patch.returncode == 0 and wt_patch.stdout:
+                patch_parts.append(wt_patch.stdout)
+
+            untracked = self._run_git(worktree_path, ["ls-files", "--others", "--exclude-standard"])
+            if untracked.returncode == 0:
+                for line in untracked.stdout.splitlines():
+                    _add_file(line)
+
+        full_patch = "\n".join(p for p in patch_parts if p).strip()
+        truncated = len(full_patch) > max_chars
+        bounded_patch = full_patch[:max_chars] if truncated else full_patch
+
+        return TaskDiffSummary(
+            task_id=task_id,
+            project_id=project_id,
+            branch_name=branch_name,
+            worktree_path=worktree_path,
+            base_branch=resolved_base,
+            changed_files=changed_files,
+            diff_stat="\n".join(stat_parts).strip(),
+            patch=bounded_patch,
+            truncated=truncated,
+        )
+
+    def get_task_diff(
+        self,
+        project_id: uuid.UUID,
+        task_id: uuid.UUID,
+        *,
+        base_branch: str = "frontman/integration",
+    ) -> TaskDiffSummary:
+        with self._session() as session:
+            project = self._require_project(session, project_id)
+            task = self._task_repo.get(session, task_id)
+            if task is None or task.project_id != project_id:
+                raise DatabaseError(
+                    f"Task {task_id} not found for project {project_id}.",
+                    code="TASK_NOT_FOUND",
+                    recoverable=False,
+                    context={"project_id": str(project_id), "task_id": str(task_id)},
+                )
+            repo_root = Path(project.repo_path)
+
+        get_worktree_diff = getattr(self._worktree_mgr, "get_worktree_diff", None)
+        if callable(get_worktree_diff):
+            try:
+                wt_diff = get_worktree_diff(repo_root, str(task_id), base_branch=base_branch)
+            except WorktreeError as exc:
+                raise WorkflowError(
+                    str(exc),
+                    code="TASK_WORKTREE_NOT_FOUND",
+                    context={"project_id": str(project_id), "task_id": str(task_id)},
+                ) from exc
+            return TaskDiffSummary(
+                task_id=task_id,
+                project_id=project_id,
+                branch_name=str(getattr(wt_diff, "branch_name", "")),
+                worktree_path=Path(
+                    getattr(
+                        wt_diff,
+                        "worktree_path",
+                        self._worktree_mgr.worktree_path_for(repo_root, str(task_id)),
+                    )
+                ),
+                base_branch=str(getattr(wt_diff, "base_branch", base_branch)),
+                changed_files=list(getattr(wt_diff, "changed_files", [])),
+                diff_stat=str(getattr(wt_diff, "diff_stat", "")),
+                patch=str(getattr(wt_diff, "patch", "")),
+                truncated=bool(getattr(wt_diff, "truncated", False)),
+            )
+
+        return self._compute_task_diff_fallback(
+            repo_root=repo_root,
+            project_id=project_id,
+            task_id=task_id,
+            base_branch=base_branch,
+        )
 
     def list_usage(self, project_id: uuid.UUID, *, limit: int = 500) -> list[TokenUsageSummary]:
         if not 1 <= limit <= 5000:
