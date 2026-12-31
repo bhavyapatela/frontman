@@ -1,13 +1,10 @@
 from pathlib import Path
 
 import pytest
-
 from tests.test_db import resolve_test_database_url
 
 
-def test_missing_test_database_url_fails(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
+def test_missing_test_database_url_fails(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.chdir(tmp_path)
     monkeypatch.delenv("TEST_DATABASE_URL", raising=False)
 
@@ -21,7 +18,9 @@ def test_same_database_rejected_with_safe_error(
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("GROQ_API_KEY", "secret-groq")
     monkeypatch.setenv("DATABASE_URL", "postgresql+psycopg://u:devsecret@localhost:5432/frontman")
-    monkeypatch.setenv("TEST_DATABASE_URL", "postgresql+psycopg://u:testsecret@localhost:5432/frontman")
+    monkeypatch.setenv(
+        "TEST_DATABASE_URL", "postgresql+psycopg://u:testsecret@localhost:5432/frontman"
+    )
 
     with pytest.raises(RuntimeError, match="must not target the development database") as exc_info:
         resolve_test_database_url()
@@ -61,9 +60,7 @@ def test_equivalent_url_representations_rejected(
         resolve_test_database_url()
 
 
-def test_different_test_database_succeeds(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
+def test_different_test_database_succeeds(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("GROQ_API_KEY", "secret-groq")
     monkeypatch.setenv("DATABASE_URL", "postgresql+psycopg://u:p@localhost:5432/frontman")

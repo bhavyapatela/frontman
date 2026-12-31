@@ -22,9 +22,7 @@ def _init_repo(repo_root: Path) -> None:
     )
     (repo_root / "README.md").write_text("# Demo\n", encoding="utf-8")
     subprocess.run(["git", "add", "README.md"], cwd=repo_root, check=True, capture_output=True)
-    subprocess.run(
-        ["git", "commit", "-m", "init"], cwd=repo_root, check=True, capture_output=True
-    )
+    subprocess.run(["git", "commit", "-m", "init"], cwd=repo_root, check=True, capture_output=True)
 
 
 def test_worktree_lifecycle_and_dirty_preservation(tmp_path: Path) -> None:

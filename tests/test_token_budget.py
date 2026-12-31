@@ -53,7 +53,8 @@ async def test_budget_reservation_and_circuit_breaker() -> None:
         max_tokens=100,
     )
 
-    resp = await client.complete(req, project_id=uuid4_val := uuid.uuid4())
+    project_id = uuid.uuid4()
+    resp = await client.complete(req, project_id=project_id)
     assert resp.total_tokens == 30
     assert store.used == 30
     assert store.reservations == {}
@@ -63,4 +64,4 @@ async def test_budget_reservation_and_circuit_breaker() -> None:
         max_tokens=500,
     )
     with pytest.raises(TokenBudgetExceeded):
-        await client.complete(big_req, project_id=uuid4_val)
+        await client.complete(big_req, project_id=project_id)

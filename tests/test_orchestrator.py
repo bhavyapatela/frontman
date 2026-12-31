@@ -27,9 +27,7 @@ def _init_repo(repo_root: Path) -> None:
     )
     (repo_root / "app.txt").write_text("base\n", encoding="utf-8")
     subprocess.run(["git", "add", "app.txt"], cwd=repo_root, check=True, capture_output=True)
-    subprocess.run(
-        ["git", "commit", "-m", "init"], cwd=repo_root, check=True, capture_output=True
-    )
+    subprocess.run(["git", "commit", "-m", "init"], cwd=repo_root, check=True, capture_output=True)
 
 
 def test_workflow_state_defaults() -> None:
@@ -79,7 +77,19 @@ def test_recovery_manager_states(tmp_path: Path) -> None:
     (t1.path / "wip.txt").write_text("dirty", encoding="utf-8")
 
     rec = RecoveryManager(worktree_mgr=wt_mgr)
-    assert rec.evaluate_stale_task(repo_root=repo, task_id="x", status="claimed").new_status == "pending"
-    assert rec.evaluate_stale_task(repo_root=repo, task_id="x", status="blocked").new_status == "blocked"
-    assert rec.evaluate_stale_task(repo_root=repo, task_id="x", status="verifying").new_status == "verifying"
-    assert rec.evaluate_stale_task(repo_root=repo, task_id="t1", status="in_progress").new_status == "blocked"
+    assert (
+        rec.evaluate_stale_task(repo_root=repo, task_id="x", status="claimed").new_status
+        == "pending"
+    )
+    assert (
+        rec.evaluate_stale_task(repo_root=repo, task_id="x", status="blocked").new_status
+        == "blocked"
+    )
+    assert (
+        rec.evaluate_stale_task(repo_root=repo, task_id="x", status="verifying").new_status
+        == "verifying"
+    )
+    assert (
+        rec.evaluate_stale_task(repo_root=repo, task_id="t1", status="in_progress").new_status
+        == "blocked"
+    )

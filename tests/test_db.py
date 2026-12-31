@@ -50,9 +50,7 @@ def resolve_test_database_url() -> SecretStr:
         ) from exc
 
     if _normalize_pg_identity(test_url_raw) == _normalize_pg_identity(dev_url_raw):
-        raise RuntimeError(
-            "TEST_DATABASE_URL must not target the development database."
-        )
+        raise RuntimeError("TEST_DATABASE_URL must not target the development database.")
 
     return SecretStr(test_url_raw)
 
@@ -86,9 +84,7 @@ def migrated_schema(db_engine: Engine) -> Iterator[None]:
 
 
 @pytest.fixture()
-def session_factory(
-    db_engine: Engine, migrated_schema: None
-) -> sessionmaker[Session]:
+def session_factory(db_engine: Engine, migrated_schema: None) -> sessionmaker[Session]:
     return create_session_factory(db_engine)
 
 

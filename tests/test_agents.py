@@ -56,36 +56,48 @@ async def test_planner_architect_implementer_and_verifier_agents(tmp_path: Path)
 
     from frontman.agents.planner import _PlannerPayload
 
-    planner = PlannerAgent(_MockLLM(_PlannerPayload(
-        functional_requirements=["FR1"],
-        non_functional_requirements=["NFR1"],
-        missing_information=[],
-        assumptions=["A1"],
-        risks=["R1"],
-    )))
+    planner = PlannerAgent(
+        _MockLLM(
+            _PlannerPayload(
+                functional_requirements=["FR1"],
+                non_functional_requirements=["NFR1"],
+                missing_information=[],
+                assumptions=["A1"],
+                risks=["R1"],
+            )
+        )
+    )
     p_out = await planner.run(PlannerInput(context=ctx, instructions="Plan", raw_idea="CLI"))
     assert p_out.status == AgentStatus.SUCCEEDED
     assert p_out.functional_requirements == ["FR1"]
 
     from frontman.agents.architect import _ArchitectPayload
 
-    architect = ArchitectAgent(_MockLLM(_ArchitectPayload(
-        components=["CLI"],
-        interfaces=["LLMProvider"],
-        data_flows=["CLI->Orch"],
-        technology_tradeoffs=["PG"],
-        architectural_risks=[],
-    )))
+    architect = ArchitectAgent(
+        _MockLLM(
+            _ArchitectPayload(
+                components=["CLI"],
+                interfaces=["LLMProvider"],
+                data_flows=["CLI->Orch"],
+                technology_tradeoffs=["PG"],
+                architectural_risks=[],
+            )
+        )
+    )
     a_out = await architect.run(ArchitectInput(context=ctx, instructions="Arch"))
     assert a_out.components == ["CLI"]
 
     from frontman.agents.implementer import _ImplementerPayload
 
-    impl = ImplementerAgent(_MockLLM(_ImplementerPayload(
-        changed_files=["src/a.py"],
-        summary="Done",
-        blockers=[],
-    )))
+    impl = ImplementerAgent(
+        _MockLLM(
+            _ImplementerPayload(
+                changed_files=["src/a.py"],
+                summary="Done",
+                blockers=[],
+            )
+        )
+    )
     i_out = await impl.run(
         ImplementerInput(
             context=ctx,
