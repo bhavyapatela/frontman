@@ -1,11 +1,19 @@
+import json
 from datetime import UTC, datetime
 from typing import Any
-from uuid import uuid4
 
 from sqlalchemy.orm import Session, sessionmaker
 
 from frontman.agents.architect import ArchitectAgent
-from frontman.agents.contracts import AgentContext, ArchitectInput, PlannerInput
+from frontman.agents.contracts import (
+    AgentContext,
+    AgentOutput,
+    AgentStatus,
+    ArchitectInput,
+    ArtifactType,
+    PlannerInput,
+    PlannerOutput,
+)
 from frontman.agents.planner import PlannerAgent
 from frontman.agents.task_planner import TaskPlannerAgent, TaskPlannerInput
 from frontman.db.repositories import (
@@ -16,7 +24,7 @@ from frontman.db.repositories import (
     WorkflowRunRepository,
 )
 from frontman.db.session import session_scope
-from frontman.orchestrator.approvals import ApprovalManager
+from frontman.orchestrator.approvals import ApprovalManager, GateType
 from frontman.orchestrator.artifacts import ArtifactService
 from frontman.orchestrator.graph import (
     PAUSABLE_GATES,
@@ -170,18 +178,114 @@ class FrontmanWorkflow:
             return
         self._persist_checkpoint(None, state, step_index=step_index)
 
+    @staticmethod
+    def _extract_agent_failure(output: AgentOutput, default_msg: str) -> str:
+        if output.errors:
+            return "; ".join(err.message for err in output.errors)
+        return default_msg
+
+    @staticmethod
+    def _serialize_requirements(raw_idea: str, output: PlannerOutput, feedback: str | None) -> str:
+        payload = {
+            "raw_idea": raw_idea,
+            "functional_requirements": list(output.functional_requirements),
+            "non_functional_requirements": list(output.non_functional_requirements),
+            "missing_information": list(output.missing_information),
+            "assumptions": list(output.assumptions),
+            "risks": list(output.risks),
+            "feedback": feedback,
+        }
+        return json.dumps(payload, indent=2, sort_keys=True)
+
+    @staticmethod
+    def _serialize_spec(raw_idea: str, output: PlannerOutput, feedback: str | None) -> str:
+        payload = {
+            "summary": raw_idea,
+            "functional_scope": list(output.functional_requirements),
+            "non_functional_constraints": list(output.non_functional_requirements),
+            "assumptions": list(output.assumptions),
+            "known_risks": list(output.risks),
+            "open_questions": list(output.missing_information),
+            "revision_feedback": feedback,
+        }
+        return json.dumps(payload, indent=2, sort_keys=True)
+
+    def _fail_state(self, state: WorkflowState, message: str) -> WorkflowState:
+        state.last_error = message
+        state.pending_gate_id = None
+        state.stage = WorkflowStage.FAILED
+        if self._session_factory is not None:
+            with session_scope(self._session_factory) as session:
+                self._sync_run_status(session, state)
+        return state
+
     async def _node_planning(self, state: WorkflowState) -> WorkflowState:
         ctx = AgentContext(project_id=state.project_id)
-        await self._planner.run(
+        effective_idea = state.raw_idea or "Software project"
+        planner_output = await self._planner.run(
             PlannerInput(
                 context=ctx,
                 instructions="Produce structured requirements.",
-                raw_idea=state.raw_idea or "Software project",
+                raw_idea=effective_idea,
                 feedback=state.feedback,
             )
         )
+        if planner_output.status == AgentStatus.FAILED:
+            return self._fail_state(
+                state,
+                self._extract_agent_failure(planner_output, "PlannerAgent failed."),
+            )
+
+        req_content = self._serialize_requirements(effective_idea, planner_output, state.feedback)
+        spec_content = self._serialize_spec(effective_idea, planner_output, state.feedback)
+
+        if self._session_factory is not None:
+            with session_scope(self._session_factory) as session:
+                req_art = self._artifact_service.create_artifact(
+                    session,
+                    project_id=state.project_id,
+                    artifact_type=ArtifactType.REQUIREMENTS,
+                    content=req_content,
+                )
+                spec_art = self._artifact_service.create_artifact(
+                    session,
+                    project_id=state.project_id,
+                    artifact_type=ArtifactType.SPEC,
+                    content=spec_content,
+                )
+                gate = self._approval_manager.ensure_pending_gate(
+                    session,
+                    project_id=state.project_id,
+                    gate_type=GateType.SPEC_ARCH,
+                )
+                state.artifact_ids[ArtifactType.REQUIREMENTS.value] = req_art.id
+                state.artifact_ids[ArtifactType.SPEC.value] = spec_art.id
+                state.pending_gate_id = gate.id
+                state.stage = WorkflowStage.GATE_SPEC_ARCH
+                self._sync_run_status(session, state)
+            return state
+
+        req_art = self._artifact_service.create_artifact(
+            None,
+            project_id=state.project_id,
+            artifact_type=ArtifactType.REQUIREMENTS,
+            content=req_content,
+        )
+        spec_art = self._artifact_service.create_artifact(
+            None,
+            project_id=state.project_id,
+            artifact_type=ArtifactType.SPEC,
+            content=spec_content,
+        )
+        gate = self._approval_manager.ensure_pending_gate(
+            None,
+            project_id=state.project_id,
+            gate_type=GateType.SPEC_ARCH,
+        )
+        state.artifact_ids[ArtifactType.REQUIREMENTS.value] = req_art.id
+        state.artifact_ids[ArtifactType.SPEC.value] = spec_art.id
+        state.pending_gate_id = gate.id
         state.stage = WorkflowStage.GATE_SPEC_ARCH
-        state.pending_gate_id = uuid4()
         return state
 
     async def _node_task_planning(self, state: WorkflowState) -> WorkflowState:
@@ -201,7 +305,12 @@ class FrontmanWorkflow:
             )
         )
         state.stage = WorkflowStage.GATE_TASK_PLAN
-        state.pending_gate_id = uuid4()
+        gate = self._approval_manager.ensure_pending_gate(
+            None,
+            project_id=state.project_id,
+            gate_type=GateType.TASK_PLAN,
+        )
+        state.pending_gate_id = gate.id
         return state
 
     async def step(self, state: WorkflowState, *, raw_idea: str = "") -> WorkflowState:
