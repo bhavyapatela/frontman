@@ -6,7 +6,16 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from frontman.core.errors import DatabaseError, ValidationError
-from frontman.db.models import ApprovalGate, Artifact, ExecutionLog, Project, Task, TokenUsage
+from frontman.db.models import (
+    ApprovalGate,
+    Artifact,
+    Decision,
+    ExecutionLog,
+    Project,
+    SecurityAuditLog,
+    Task,
+    TokenUsage,
+)
 
 
 class ProjectRepository:
@@ -383,3 +392,79 @@ class TokenUsageRepository:
             else Decimal("0.000000")
         )
         return total_tokens, total_cost
+
+
+class DecisionRepository:
+    def create(
+        self,
+        session: Session,
+        project_id: uuid.UUID,
+        title: str,
+        decision: str,
+        rationale: str,
+    ) -> Decision:
+        record = Decision(
+            project_id=project_id,
+            title=title,
+            decision=decision,
+            rationale=rationale,
+        )
+        session.add(record)
+        session.flush()
+        return record
+
+    def get(self, session: Session, decision_id: uuid.UUID) -> Decision | None:
+        return session.get(Decision, decision_id)
+
+    def list_for_project(self, session: Session, project_id: uuid.UUID) -> list[Decision]:
+        stmt = (
+            select(Decision)
+            .where(Decision.project_id == project_id)
+            .order_by(Decision.created_at.asc())
+        )
+        return list(session.scalars(stmt))
+
+
+class SecurityAuditLogRepository:
+    def record(
+        self,
+        session: Session,
+        project_id: uuid.UUID,
+        event_type: str,
+        severity: str,
+        actor: str,
+        decision: str,
+        reason: str,
+        *,
+        task_id: uuid.UUID | None = None,
+        details: dict[str, Any] | None = None,
+    ) -> SecurityAuditLog:
+        entry = SecurityAuditLog(
+            project_id=project_id,
+            task_id=task_id,
+            event_type=event_type,
+            severity=severity,
+            actor=actor,
+            decision=decision,
+            reason=reason,
+            details=details or {},
+        )
+        session.add(entry)
+        session.flush()
+        return entry
+
+    def list_for_project(
+        self,
+        session: Session,
+        project_id: uuid.UUID,
+        *,
+        severity: str | None = None,
+        limit: int | None = None,
+    ) -> list[SecurityAuditLog]:
+        stmt = select(SecurityAuditLog).where(SecurityAuditLog.project_id == project_id)
+        if severity is not None:
+            stmt = stmt.where(SecurityAuditLog.severity == severity)
+        stmt = stmt.order_by(SecurityAuditLog.created_at.asc())
+        if limit is not None:
+            stmt = stmt.limit(limit)
+        return list(session.scalars(stmt))
