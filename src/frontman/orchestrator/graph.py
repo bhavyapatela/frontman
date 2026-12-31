@@ -256,9 +256,11 @@ class FrontmanStateGraph:
         self,
         nodes: Mapping[WorkflowStage, NodeHandler] | None = None,
         *,
+        on_checkpoint: CheckpointHook | None = None,
         prefer_langgraph: bool = True,
     ) -> None:
         self._nodes: dict[WorkflowStage, NodeHandler] = dict(nodes) if nodes else {}
+        self._on_checkpoint: CheckpointHook | None = on_checkpoint
         self._prefer_langgraph = prefer_langgraph
         self._compiled: Any | None = None
 
@@ -272,6 +274,20 @@ class FrontmanStateGraph:
         """Register a sync or async node handler for ``stage``."""
         self._nodes[stage] = handler
         self._compiled = None
+
+    def set_checkpoint_hook(self, hook: CheckpointHook | None) -> None:
+        """Register or clear the checkpoint callback invoked after each executed step."""
+        self._on_checkpoint = hook
+        self._compiled = None
+
+    async def _emit_checkpoint(
+        self, step_index: int, executed_stage: WorkflowStage, state: WorkflowState
+    ) -> None:
+        if self._on_checkpoint is None:
+            return
+        result = self._on_checkpoint(step_index, executed_stage, state.model_copy(deep=True))
+        if inspect.isawaitable(result):
+            await result
 
     async def _invoke_node(self, stage: WorkflowStage, state: WorkflowState) -> WorkflowState:
         working = state.model_copy(deep=True)
@@ -320,6 +336,7 @@ class FrontmanStateGraph:
             def _make_node(bound_stage: WorkflowStage) -> Any:
                 async def _node(envelope: _GraphEnvelope) -> _GraphEnvelope:
                     updated = await self._invoke_node(bound_stage, envelope["wf_state"])
+                    await self._emit_checkpoint(envelope["step_index"], bound_stage, updated)
                     return {
                         "wf_state": updated,
                         "step_index": envelope["step_index"] + 1,
@@ -337,6 +354,16 @@ class FrontmanStateGraph:
             builder.add_conditional_edges(stage.value, _make_edge(stage), path_map)
 
         return builder.compile()
+
+    async def step(self, state: WorkflowState, *, step_index: int = 0) -> WorkflowState:
+        """Execute a single workflow node step and emit a checkpoint if non-terminal."""
+        working = state.model_copy(deep=True)
+        if resolve_entry_target(working) == _GRAPH_END:
+            return working
+        executing_stage = working.stage
+        updated = await self._invoke_node(executing_stage, working)
+        await self._emit_checkpoint(step_index, executing_stage, updated)
+        return updated
 
     async def run(self, state: WorkflowState, *, max_steps: int = 50) -> WorkflowState:
         """Execute workflow graph until a pause gate, terminal stage, or step limit."""
@@ -371,6 +398,7 @@ class FrontmanStateGraph:
         while steps_executed < max_steps:
             executing_stage = current.stage
             current = await self._invoke_node(executing_stage, current)
+            await self._emit_checkpoint(steps_executed, executing_stage, current)
             steps_executed += 1
             if resolve_edge_target(executing_stage, current) == _GRAPH_END:
                 return current
