@@ -1,4 +1,6 @@
 import subprocess
+from datetime import UTC, datetime
+from decimal import Decimal
 from pathlib import Path
 from uuid import uuid4
 
@@ -7,11 +9,14 @@ import pytest
 from frontman.agents import (
     AcceptanceCriterion,
     AgentContext,
+    AgentExecutionMetadata,
     AgentRole,
     AgentStatus,
     ArtifactReference,
     ArtifactType,
     ContextManager,
+    DeliveryCoordinatorAgent,
+    DeliveryReportInput,
     ErrorCategory,
     FileEdit,
     ImplementerAgent,
@@ -20,10 +25,12 @@ from frontman.agents import (
     PlannerInput,
     SecurityReviewerAgent,
     SecurityReviewInput,
+    SecurityReviewOutput,
     TaskDraft,
     TaskPlannerAgent,
     TaskPlannerInput,
     VerificationDecision,
+    VerificationFinding,
     validate_task_dag,
 )
 from frontman.agents.implementer import _ImplementerPayload
@@ -406,3 +413,90 @@ async def test_security_reviewer_expanded_findings_and_audit_logging(tmp_path: P
     assert any(ev.severity == AuditSeverity.CRITICAL for ev in events)
     assert audit.requires_high_risk_gate(events) is True
     assert audit.should_block_workflow(events) is True
+
+
+@pytest.mark.asyncio
+async def test_delivery_coordinator_with_mock_provider_and_deterministic_fallback() -> None:
+    project_id = uuid4()
+    spec_ref = ArtifactReference(
+        artifact_id=uuid4(),
+        artifact_type=ArtifactType.SPEC,
+        version=1,
+        checksum="sha256:spec",
+        summary="Spec v1",
+    )
+    evidence_ref = ArtifactReference(
+        artifact_id=uuid4(),
+        artifact_type=ArtifactType.VERIFICATION_EVIDENCE,
+        version=1,
+        checksum="sha256:verify",
+        summary="pytest=passed",
+    )
+    ctx = AgentContext(project_id=project_id, artifact_refs=[spec_ref])
+
+    passing_security = SecurityReviewOutput(
+        status=AgentStatus.SUCCEEDED,
+        metadata=AgentExecutionMetadata(
+            agent_role=AgentRole.SECURITY_REVIEWER,
+            started_at=datetime.now(UTC),
+        ),
+        decision=VerificationDecision.PASS,
+        findings=[],
+    )
+
+    mock_provider = DeterministicMockProvider()
+    llm_coordinator = DeliveryCoordinatorAgent(llm=mock_provider)
+    ready_out = await llm_coordinator.run(
+        DeliveryReportInput(
+            context=ctx,
+            instructions="Produce final delivery report",
+            project_name="Todo API",
+            raw_idea="Build Todo API",
+            artifacts=[spec_ref],
+            total_tasks=2,
+            completed_tasks=2,
+            verification_evidence=[evidence_ref],
+            verification_decision=VerificationDecision.PASS,
+            security_review=passing_security,
+            total_tokens=2400,
+            estimated_cost_usd=Decimal("0.004200"),
+        )
+    )
+    assert ready_out.status == AgentStatus.SUCCEEDED
+    assert ready_out.metadata.agent_role == AgentRole.DELIVERY_COORDINATOR
+    assert ready_out.release_ready is True
+    assert ready_out.summary
+    assert ready_out.recommendations
+    assert len(ready_out.artifact_refs) == 2
+    assert ready_out.total_tokens == 2400
+    assert ready_out.estimated_cost_usd == Decimal("0.004200")
+    assert len(mock_provider.requests) == 1
+
+    # Deterministic fallback without LLM blocks release_ready when security fails or tasks remain
+    failing_security = SecurityReviewOutput(
+        status=AgentStatus.FAILED,
+        metadata=AgentExecutionMetadata(
+            agent_role=AgentRole.SECURITY_REVIEWER,
+            started_at=datetime.now(UTC),
+        ),
+        decision=VerificationDecision.FAIL,
+        findings=[VerificationFinding(severity="critical", message="Hardcoded secret")],
+    )
+    fallback_coordinator = DeliveryCoordinatorAgent(llm=None)
+    blocked_out = await fallback_coordinator.run(
+        DeliveryReportInput(
+            context=ctx,
+            instructions="Produce delivery report",
+            project_name="Todo API",
+            total_tasks=3,
+            completed_tasks=2,
+            verification_decision=VerificationDecision.FAIL,
+            security_review=failing_security,
+            total_tokens=1000,
+            estimated_cost_usd=Decimal("0.001000"),
+        )
+    )
+    assert blocked_out.status == AgentStatus.SUCCEEDED
+    assert blocked_out.release_ready is False
+    assert "Todo API" in blocked_out.summary
+    assert len(blocked_out.recommendations) == 3
