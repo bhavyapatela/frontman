@@ -1,0 +1,116 @@
+import shutil
+from pathlib import Path
+
+from pydantic import BaseModel
+
+DEFAULT_PROTECTED_PATHS = frozenset({".git", ".env"})
+
+
+class WorkspaceError(Exception):
+    pass
+
+
+class WorkspaceBoundaryError(WorkspaceError):
+    pass
+
+
+class WorkspaceNotFoundError(WorkspaceError):
+    pass
+
+
+class WorkspaceMetadata(BaseModel):
+    root_path: Path
+    exists: bool
+    is_git_repo: bool
+    file_count: int
+
+
+class WorkspaceManager:
+    def __init__(self, protected_paths: frozenset[str] | None = None) -> None:
+        self._protected_paths = (
+            protected_paths if protected_paths is not None else DEFAULT_PROTECTED_PATHS
+        )
+
+    def create_workspace(self, path: Path) -> Path:
+        if path.exists() and not path.is_dir():
+            raise WorkspaceError(f"Workspace path exists and is not a directory: {path}")
+        path.mkdir(parents=True, exist_ok=True)
+        return path.resolve(strict=True)
+
+    def register_workspace(self, path: Path) -> Path:
+        return self.validate_workspace(path)
+
+    def exists(self, workspace_root: Path) -> bool:
+        return workspace_root.exists() and workspace_root.is_dir()
+
+    def validate_workspace(self, workspace_root: Path) -> Path:
+        if not self.exists(workspace_root):
+            raise WorkspaceNotFoundError(f"Workspace does not exist: {workspace_root}")
+        return workspace_root.resolve(strict=True)
+
+    def resolve_path(self, workspace_root: Path, relative_path: str | Path) -> Path:
+        root = self.validate_workspace(workspace_root)
+        candidate = Path(relative_path)
+        if candidate.is_absolute():
+            raise WorkspaceBoundaryError("Absolute paths are not permitted.")
+
+        resolved = (root / candidate).resolve(strict=False)
+        try:
+            rel = resolved.relative_to(root)
+        except ValueError as exc:
+            raise WorkspaceBoundaryError("Path escapes workspace boundary.") from exc
+
+        if rel.parts and rel.parts[0] in self._protected_paths:
+            raise WorkspaceBoundaryError(f"Access to protected path '{rel.parts[0]}' is blocked.")
+
+        return resolved
+
+    def read_file(self, workspace_root: Path, relative_path: str | Path) -> str:
+        target = self.resolve_path(workspace_root, relative_path)
+        if not target.is_file():
+            raise WorkspaceNotFoundError(f"File not found: {relative_path}")
+        return target.read_text(encoding="utf-8")
+
+    def write_file(
+        self,
+        workspace_root: Path,
+        relative_path: str | Path,
+        content: str,
+        *,
+        overwrite: bool = True,
+    ) -> Path:
+        target = self.resolve_path(workspace_root, relative_path)
+        if target.exists() and not overwrite:
+            raise WorkspaceError(f"File already exists and overwrite=False: {relative_path}")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content, encoding="utf-8")
+        return target
+
+    def list_dir(
+        self, workspace_root: Path, relative_path: str | Path = "."
+    ) -> list[Path]:
+        target = self.resolve_path(workspace_root, relative_path)
+        if not target.is_dir():
+            raise WorkspaceNotFoundError(f"Directory not found: {relative_path}")
+        root = self.validate_workspace(workspace_root)
+        return sorted(
+            p.relative_to(root)
+            for p in target.iterdir()
+            if p.name not in self._protected_paths
+        )
+
+    def get_metadata(self, workspace_root: Path) -> WorkspaceMetadata:
+        root = self.validate_workspace(workspace_root)
+        file_count = sum(1 for p in root.rglob("*") if p.is_file())
+        return WorkspaceMetadata(
+            root_path=root,
+            exists=True,
+            is_git_repo=(root / ".git").exists(),
+            file_count=file_count,
+        )
+
+    def remove_workspace(self, workspace_root: Path, *, confirm: bool = False) -> None:
+        if not confirm:
+            raise WorkspaceError("Explicit confirm=True is required to remove a workspace.")
+        root = self.validate_workspace(workspace_root)
+        shutil.rmtree(root)
