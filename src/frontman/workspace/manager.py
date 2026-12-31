@@ -1,9 +1,20 @@
+import fnmatch
 import shutil
 from pathlib import Path
 
 from pydantic import BaseModel
 
 DEFAULT_PROTECTED_PATHS = frozenset({".git", ".env"})
+DEFAULT_SECRET_PATTERNS: tuple[str, ...] = (
+    ".git",
+    ".env",
+    ".env.*",
+    "*.pem",
+    "*.key",
+    "id_rsa",
+    "id_ed25519",
+    "secrets.*",
+)
 
 
 class WorkspaceError(Exception):
@@ -26,10 +37,24 @@ class WorkspaceMetadata(BaseModel):
 
 
 class WorkspaceManager:
-    def __init__(self, protected_paths: frozenset[str] | None = None) -> None:
+    def __init__(
+        self,
+        protected_paths: frozenset[str] | None = None,
+        secret_patterns: tuple[str, ...] | None = None,
+    ) -> None:
         self._protected_paths = (
             protected_paths if protected_paths is not None else DEFAULT_PROTECTED_PATHS
         )
+        self._protected_paths_lower = frozenset(p.lower() for p in self._protected_paths)
+        self._secret_patterns = (
+            secret_patterns if secret_patterns is not None else DEFAULT_SECRET_PATTERNS
+        )
+
+    def _is_protected_segment(self, segment: str) -> bool:
+        lowered = segment.lower()
+        if segment in self._protected_paths or lowered in self._protected_paths_lower:
+            return True
+        return any(fnmatch.fnmatch(lowered, pattern) for pattern in self._secret_patterns)
 
     def create_workspace(self, path: Path) -> Path:
         if path.exists() and not path.is_dir():
@@ -94,8 +119,13 @@ class WorkspaceManager:
         except ValueError as exc:
             raise WorkspaceBoundaryError("Path escapes workspace boundary.") from exc
 
-        if rel.parts and rel.parts[0] in self._protected_paths:
-            raise WorkspaceBoundaryError(f"Access to protected path '{rel.parts[0]}' is blocked.")
+        for part in candidate.parts:
+            if part not in ("", ".", "..") and self._is_protected_segment(part):
+                raise WorkspaceBoundaryError(f"Access to protected path '{part}' is blocked.")
+
+        for part in rel.parts:
+            if self._is_protected_segment(part):
+                raise WorkspaceBoundaryError(f"Access to protected path '{part}' is blocked.")
 
         return resolved
 
@@ -126,7 +156,7 @@ class WorkspaceManager:
             raise WorkspaceNotFoundError(f"Directory not found: {relative_path}")
         root = self.validate_workspace(workspace_root)
         return sorted(
-            p.relative_to(root) for p in target.iterdir() if p.name not in self._protected_paths
+            p.relative_to(root) for p in target.iterdir() if not self._is_protected_segment(p.name)
         )
 
     def get_metadata(self, workspace_root: Path) -> WorkspaceMetadata:
