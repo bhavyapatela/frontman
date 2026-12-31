@@ -1,3 +1,6 @@
+from frontman.agents.architect import ArchitectAgent
+from frontman.agents.base import BaseAgent, StructuredCallOutcome
+from frontman.agents.context import ContextManager
 from frontman.agents.contracts import (
     AcceptanceCriterion,
     AgentContext,
@@ -11,16 +14,30 @@ from frontman.agents.contracts import (
     ArchitectOutput,
     ArtifactReference,
     ArtifactType,
+    DeliveryReportInput,
+    DeliveryReportOutput,
     ErrorCategory,
+    FileEdit,
     ImplementerInput,
     ImplementerOutput,
     PlannerInput,
     PlannerOutput,
+    SecurityReviewInput,
+    SecurityReviewOutput,
+    TaskDraft,
+    TaskPlannerInput,
+    TaskPlannerOutput,
     VerificationDecision,
     VerificationFinding,
     VerifierInput,
     VerifierOutput,
 )
+from frontman.agents.delivery_coordinator import DeliveryCoordinatorAgent
+from frontman.agents.implementer import ImplementerAgent
+from frontman.agents.planner import PlannerAgent
+from frontman.agents.security_reviewer import SecurityReviewerAgent
+from frontman.agents.task_planner import TaskPlannerAgent, validate_task_dag
+from frontman.agents.verifier import VerifierAgent
 
 __all__ = [
     "AcceptanceCriterion",
@@ -31,17 +48,36 @@ __all__ = [
     "AgentOutput",
     "AgentRole",
     "AgentStatus",
+    "ArchitectAgent",
     "ArchitectInput",
     "ArchitectOutput",
     "ArtifactReference",
     "ArtifactType",
+    "BaseAgent",
+    "ContextManager",
+    "DeliveryCoordinatorAgent",
+    "DeliveryReportInput",
+    "DeliveryReportOutput",
     "ErrorCategory",
+    "FileEdit",
+    "ImplementerAgent",
     "ImplementerInput",
     "ImplementerOutput",
+    "PlannerAgent",
     "PlannerInput",
     "PlannerOutput",
+    "SecurityReviewInput",
+    "SecurityReviewOutput",
+    "SecurityReviewerAgent",
+    "StructuredCallOutcome",
+    "TaskDraft",
+    "TaskPlannerAgent",
+    "TaskPlannerInput",
+    "TaskPlannerOutput",
     "VerificationDecision",
     "VerificationFinding",
+    "VerifierAgent",
     "VerifierInput",
     "VerifierOutput",
+    "validate_task_dag",
 ]
