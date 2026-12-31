@@ -1,0 +1,161 @@
+"use client";
+
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  Activity,
+  ArrowLeft,
+  ArrowUpRight,
+  Box,
+  CheckCircle2,
+  CirclePlay,
+  FileCheck2,
+  GitBranch,
+  RotateCcw,
+  ShieldCheck,
+  type LucideIcon,
+} from "lucide-react";
+import Link from "next/link";
+import { useParams } from "next/navigation";
+import { useState } from "react";
+import { AppShell } from "@/components/app-shell";
+import { EmptyPanel, ErrorPanel, LoadingBlock } from "@/components/feedback";
+import { StatusBadge } from "@/components/status-badge";
+import { Button } from "@/components/ui/button";
+import { api, formatCurrency, formatDate, formatNumber } from "@/lib/api";
+
+export default function ProjectDetailPage() {
+  const { projectId } = useParams<{ projectId: string }>();
+  const queryClient = useQueryClient();
+  const inspection = useQuery({ queryKey: ["project", projectId], queryFn: () => api.inspect(projectId), enabled: Boolean(projectId), refetchInterval: 10_000 });
+  const tasks = useQuery({ queryKey: ["tasks", projectId], queryFn: () => api.tasks(projectId), enabled: Boolean(projectId), refetchInterval: 10_000 });
+  const artifacts = useQuery({ queryKey: ["artifacts", projectId], queryFn: () => api.artifacts(projectId, true), enabled: Boolean(projectId), refetchInterval: 20_000 });
+  const logs = useQuery({ queryKey: ["logs", projectId], queryFn: () => api.logs(projectId, false, 12), enabled: Boolean(projectId), refetchInterval: 10_000 });
+  const securityLogs = useQuery({ queryKey: ["security-logs", projectId], queryFn: () => api.logs(projectId, true, 12), enabled: Boolean(projectId), refetchInterval: 15_000 });
+  const [idea, setIdea] = useState("");
+  const refreshProject = async () => {
+    await Promise.all([
+      queryClient.invalidateQueries({ queryKey: ["project", projectId] }),
+      queryClient.invalidateQueries({ queryKey: ["tasks", projectId] }),
+      queryClient.invalidateQueries({ queryKey: ["artifacts", projectId] }),
+      queryClient.invalidateQueries({ queryKey: ["logs", projectId] }),
+      queryClient.invalidateQueries({ queryKey: ["security-logs", projectId] }),
+      queryClient.invalidateQueries({ queryKey: ["overview"] }),
+      queryClient.invalidateQueries({ queryKey: ["pending-approvals"] }),
+    ]);
+  };
+  const run = useMutation({ mutationFn: () => api.run(projectId), onSuccess: refreshProject });
+  const recover = useMutation({ mutationFn: () => api.recover(projectId), onSuccess: refreshProject });
+  const deliver = useMutation({ mutationFn: () => api.deliver(projectId), onSuccess: refreshProject });
+  const submitIdea = useMutation({
+    mutationFn: () => api.submitIdea(projectId, idea.trim()),
+    onSuccess: async () => {
+      setIdea("");
+      await refreshProject();
+    },
+  });
+
+  return (
+    <AppShell>
+      {inspection.isLoading && <LoadingBlock label="Loading persisted project state" />}
+      {inspection.isError && <ErrorPanel message={inspection.error.message} onRetry={() => void inspection.refetch()} />}
+      {inspection.data && (
+        <>
+          <Link href="/projects" className="back-link"><ArrowLeft size={14} /> Projects</Link>
+          <div className="project-detail-heading">
+            <div>
+              <div className="eyebrow"><span className="eyebrow-line" />PROJECT WORKSPACE</div>
+              <div className="project-title-row"><h1>{inspection.data.project.name}</h1><StatusBadge status={inspection.data.run_status ?? inspection.data.current_stage} /></div>
+              <div className="project-repo-line"><GitBranch size={14} /><code>{inspection.data.project.repo_path}</code><span>·</span><span>Updated {formatDate(inspection.data.project.updated_at)}</span></div>
+            </div>
+            <div className="project-controls">
+              <Button onClick={() => recover.mutate()} disabled={recover.isPending}><RotateCcw size={15} />{recover.isPending ? "Recovering…" : "Recover"}</Button>
+              <Button onClick={() => run.mutate()} disabled={run.isPending || deliver.isPending}><CirclePlay size={15} />{run.isPending ? "Running…" : "Advance workflow"}</Button>
+              <Button variant="primary" onClick={() => deliver.mutate()} disabled={deliver.isPending || inspection.data.current_stage !== "gate_delivery"}><CheckCircle2 size={15} />{deliver.isPending ? "Delivering…" : "Deliver"}</Button>
+            </div>
+          </div>
+
+          {(run.isError || recover.isError || deliver.isError) && <ErrorPanel message={(run.error ?? recover.error ?? deliver.error)?.message ?? "Action failed"} onRetry={() => { run.reset(); recover.reset(); deliver.reset(); }} />}
+
+          {inspection.data.current_stage === "init" && (
+            <section className="surface idea-panel">
+              <div className="section-header"><div><div className="section-kicker"><CirclePlay size={14} /> START WORKFLOW</div><h2>Submit an idea</h2></div></div>
+              <form onSubmit={(event) => { event.preventDefault(); submitIdea.mutate(); }}>
+                <label className="form-field"><span>What should FRONTMAN build?</span><textarea rows={3} value={idea} onChange={(event) => setIdea(event.target.value)} placeholder="Describe the software change you want this repository to make…" /></label>
+                <div className="idea-submit-row"><span>Submission creates persisted requirements and approval state.</span><Button type="submit" variant="primary" disabled={!idea.trim() || submitIdea.isPending}>{submitIdea.isPending ? "Submitting…" : "Submit idea"}</Button></div>
+              </form>
+              {submitIdea.isError && <div className="inline-error" role="alert">{submitIdea.error.message}</div>}
+            </section>
+          )}
+
+          <section className="project-summary-grid">
+            <SummaryCell label="Current stage" value={inspection.data.current_stage.replaceAll("_", " ")} icon={Activity} />
+            <SummaryCell label="Tasks completed" value={`${formatNumber(inspection.data.completed_tasks)} / ${formatNumber(inspection.data.total_tasks)}`} icon={CheckCircle2} />
+            <SummaryCell label="Pending gates" value={formatNumber(inspection.data.pending_gates.length)} icon={ShieldCheck} />
+            <SummaryCell label="Token usage" value={formatNumber(inspection.data.total_tokens)} icon={Box} detail={formatCurrency(inspection.data.cost_usd)} />
+          </section>
+
+          {inspection.data.pending_gates.length > 0 && (
+            <div className="gate-banner"><ShieldCheck size={18} /><div><strong>Workflow is waiting for a decision</strong><span>{inspection.data.pending_gates.length} approval gate(s) are pending for this project.</span></div><Link href="/approvals">Review approvals <ArrowUpRight size={14} /></Link></div>
+          )}
+          {inspection.data.last_error && <div className="project-error"><strong>Last workflow error</strong><span>{inspection.data.last_error}</span></div>}
+
+          <section className="surface pipeline-panel">
+            <div className="section-header"><div><div className="section-kicker"><Activity size={14} /> PIPELINE STATE</div><h2>Persisted workflow position</h2></div><StatusBadge status={inspection.data.run_status ?? "not started"} /></div>
+            <div className="pipeline-current"><span className="pipeline-index">CURRENT RECORD</span><div className="pipeline-current-marker"><span className="pulse-dot" /></div><div><strong>{inspection.data.current_stage.replaceAll("_", " ")}</strong><span>{inspection.data.run_status ? `Run ${inspection.data.run_status}` : "No workflow run recorded yet"}</span></div></div>
+            <p className="pipeline-note">Only the stage currently stored by FRONTMAN is shown here. Historical stage completion and duration are not inferred.</p>
+          </section>
+
+          <div className="project-detail-grid">
+            <section className="surface detail-section">
+              <div className="section-header"><div><div className="section-kicker"><CheckCircle2 size={14} /> TASK EXECUTION</div><h2>Tasks</h2></div><span className="section-total">{tasks.data?.length ?? "—"}</span></div>
+              {tasks.isLoading && <LoadingBlock label="Loading tasks" />}
+              {tasks.isError && <ErrorPanel message={tasks.error.message} onRetry={() => void tasks.refetch()} />}
+              {tasks.data && tasks.data.length === 0 && <EmptyPanel title="No tasks recorded" detail="Tasks will appear here after FRONTMAN plans this project." />}
+              {tasks.data && tasks.data.length > 0 && <div className="task-list">{tasks.data.map((task) => (
+                <div className="task-row" key={task.id}>
+                  <span className="task-status-mark"><span className="status-dot" /></span>
+                  <div className="task-copy"><strong>{task.title}</strong><span>{task.branch_name ?? "No branch assigned"}{task.retry_count > 0 ? ` · ${task.retry_count} retries` : ""}</span></div>
+                  <StatusBadge status={task.status} />
+                </div>
+              ))}</div>}
+            </section>
+
+            <section className="surface detail-section">
+              <div className="section-header"><div><div className="section-kicker"><FileCheck2 size={14} /> FACTORY OUTPUT</div><h2>Artifacts</h2></div><span className="section-total">{artifacts.data?.length ?? "—"}</span></div>
+              {artifacts.isLoading && <LoadingBlock label="Checking artifact records" />}
+              {artifacts.isError && <ErrorPanel message={artifacts.error.message} onRetry={() => void artifacts.refetch()} />}
+              {artifacts.data && artifacts.data.length === 0 && <EmptyPanel title="No artifacts recorded" detail="Generated specifications and reports will appear here." />}
+              {artifacts.data && artifacts.data.length > 0 && <div className="artifact-list">{artifacts.data.map((artifact) => (
+                <div className="artifact-row" key={artifact.id}>
+                  <span className="artifact-icon"><FileCheck2 size={15} /></span>
+                  <div className="artifact-copy"><strong>{artifact.type.replaceAll("_", " ")} <small>v{artifact.version}</small></strong><span className="artifact-checksum">{artifact.checksum}</span></div>
+                  <span className={`integrity-tag ${artifact.integrity_valid ? "integrity-good" : "integrity-bad"}`}>{artifact.integrity_valid ? "verified" : "invalid"}</span>
+                </div>
+              ))}</div>}
+            </section>
+          </div>
+
+          <section className="surface detail-section project-activity-section">
+            <div className="section-header"><div><div className="section-kicker"><Activity size={14} /> RECORDED EVENTS</div><h2>Execution log</h2></div><Link href="/approvals" className="quiet-action">Approval queue <ArrowUpRight size={14} /></Link></div>
+            {logs.isLoading && <LoadingBlock label="Loading execution events" />}
+            {logs.isError && <ErrorPanel message={logs.error.message} onRetry={() => void logs.refetch()} />}
+            {logs.data && logs.data.length === 0 && <EmptyPanel title="No execution events" detail="Persisted workflow activity will be listed here." />}
+            {logs.data && logs.data.length > 0 && <div className="log-table-wrap"><table className="data-table"><thead><tr><th>Event</th><th>Actor</th><th>State</th><th>Time</th></tr></thead><tbody>{logs.data.map((entry) => <tr key={entry.id}><td className="log-event">{entry.action_or_event.replaceAll("_", " ")}</td><td>{entry.actor}</td><td><StatusBadge status={entry.status_or_decision} /></td><td>{formatDate(entry.created_at)}</td></tr>)}</tbody></table></div>}
+          </section>
+
+          <section className="surface detail-section project-activity-section">
+            <div className="section-header"><div><div className="section-kicker"><ShieldCheck size={14} /> SECURITY AUDIT</div><h2>Security findings</h2></div><span className="section-total">{securityLogs.data?.length ?? "—"}</span></div>
+            {securityLogs.isLoading && <LoadingBlock label="Loading security audit records" />}
+            {securityLogs.isError && <ErrorPanel message={securityLogs.error.message} onRetry={() => void securityLogs.refetch()} />}
+            {securityLogs.data && securityLogs.data.length === 0 && <EmptyPanel title="No security audit records" detail="Recorded security review findings will be shown here." />}
+            {securityLogs.data && securityLogs.data.length > 0 && <div className="log-table-wrap"><table className="data-table"><thead><tr><th>Finding</th><th>Actor</th><th>Severity</th><th>Decision</th><th>Time</th></tr></thead><tbody>{securityLogs.data.map((entry) => <tr key={entry.id}><td className="log-event">{entry.action_or_event.replaceAll("_", " ")}</td><td>{entry.actor}</td><td><StatusBadge status={entry.severity} /></td><td><StatusBadge status={entry.status_or_decision} /></td><td>{formatDate(entry.created_at)}</td></tr>)}</tbody></table></div>}
+          </section>
+        </>
+      )}
+    </AppShell>
+  );
+}
+
+function SummaryCell({ label, value, icon: Icon, detail }: { label: string; value: string; icon: LucideIcon; detail?: string }) {
+  return <div className="summary-cell"><span className="summary-icon"><Icon size={16} /></span><div><span className="summary-label">{label}</span><strong>{value}</strong>{detail && <small>{detail} estimated</small>}</div></div>;
+}
