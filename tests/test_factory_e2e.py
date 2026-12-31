@@ -237,10 +237,35 @@ class _InMemorySession:
             return records[:limit_val] if limit_val is not None else records
 
         if "FROM workflow_runs" in sql:
-            return [r for r in self._store.runs.values() if pid is None or r.project_id == pid]
+            runs = [r for r in self._store.runs.values() if pid is None or r.project_id == pid]
+            if "row_number" in sql:
+                latest_by_project: dict[uuid.UUID, WorkflowRun] = {}
+                for run in sorted(runs, key=lambda r: r.started_at):
+                    latest_by_project[run.project_id] = run
+                return list(latest_by_project.values())
+            return runs
 
         if "FROM workflow_checkpoints" in sql:
-            return [cp for cp in self._store.checkpoints if pid is None or cp.run_id == pid]
+            cps = list(self._store.checkpoints)
+            proj_param = params.get("project_id_1")
+            run_param = params.get("run_id_1")
+            if proj_param is not None:
+                cps = [cp for cp in cps if cp.project_id == proj_param]
+            if run_param is not None:
+                cps = [cp for cp in cps if cp.run_id == run_param]
+            elif proj_param is None and pid is not None:
+                cps = [cp for cp in cps if cp.run_id == pid]
+            cps.sort(
+                key=lambda cp: (
+                    cp.created_at or datetime.min.replace(tzinfo=UTC),
+                    cp.step_index,
+                )
+            )
+            limit_val = next(
+                (v for k, v in params.items() if "param" in k and isinstance(v, int)),
+                None,
+            )
+            return cps[:limit_val] if limit_val is not None else cps
 
         return []
 
@@ -292,7 +317,31 @@ class _InMemorySession:
 
     def execute(self, stmt: Any) -> _ExecuteResult:
         sql, params = self._compile_params(stmt)
+        if "FROM tasks" in sql and "GROUP BY" in sql:
+            task_counts: dict[tuple[uuid.UUID, str], int] = {}
+            for task in self._store.tasks.values():
+                key = (task.project_id, task.status)
+                task_counts[key] = task_counts.get(key, 0) + 1
+            return _ExecuteResult(
+                [(pid, status, count) for (pid, status), count in task_counts.items()]
+            )
+        if "FROM approval_gates" in sql and "GROUP BY" in sql:
+            gate_counts: dict[uuid.UUID, int] = {}
+            for gate in self._store.gates.values():
+                if "approval_gates.status =" in sql and gate.status != "pending":
+                    continue
+                gate_counts[gate.project_id] = gate_counts.get(gate.project_id, 0) + 1
+            return _ExecuteResult(list(gate_counts.items()))
         if "FROM token_usage" in sql:
+            if "GROUP BY" in sql:
+                by_project: dict[uuid.UUID, tuple[int, Decimal]] = {}
+                for u in self._store.token_usage:
+                    prev_tok, prev_cost = by_project.get(u.project_id, (0, Decimal("0.000000")))
+                    by_project[u.project_id] = (
+                        prev_tok + u.prompt_tokens + u.completion_tokens,
+                        prev_cost + (u.cost_usd or Decimal("0.000000")),
+                    )
+                return _ExecuteResult([(pid, tok, cost) for pid, (tok, cost) in by_project.items()])
             uuids = self._uuid_values(params)
             pid = uuids[0] if uuids else None
             entries = [u for u in self._store.token_usage if u.project_id == pid]
@@ -514,6 +563,23 @@ async def test_factory_orchestrator_full_idea_to_delivery_e2e(tmp_path: Path) ->
     sec_logs = factory.list_logs(proj.id, security=True, limit=100)
     assert len(exec_logs) > 0
     assert len(sec_logs) > 0
+
+    overview = factory.get_overview()
+    assert overview.totals.projects == 1
+    assert overview.totals.completed_tasks == 2
+    assert overview.totals.total_tokens > 0
+
+    checkpoints = factory.list_checkpoints(proj.id)
+    assert len(checkpoints) >= 4
+    assert checkpoints[-1].stage == WorkflowStage.DELIVERED.value
+
+    evidence = factory.list_verification_evidence(proj.id)
+    assert len(evidence) >= 2
+    assert all(ev.integrity_valid is True and ev.decision == "PASS" for ev in evidence)
+
+    delivery_art = factory.get_artifact(proj.id, delivery.artifact_id, verify_checksum=True)
+    assert delivery_art.integrity_valid is True
+    assert "todo-api" in delivery_art.content
 
 
 @pytest.mark.asyncio

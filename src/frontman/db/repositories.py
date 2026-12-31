@@ -1,4 +1,5 @@
 import uuid
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Any
@@ -21,6 +22,16 @@ from frontman.db.models import (
     WorkflowCheckpoint,
     WorkflowRun,
 )
+
+
+@dataclass(frozen=True, slots=True)
+class OverviewAggregates:
+    projects: list[Project]
+    latest_runs_by_project: dict[uuid.UUID, WorkflowRun]
+    task_counts_by_project: dict[uuid.UUID, dict[str, int]]
+    pending_gates_by_project: dict[uuid.UUID, int]
+    tokens_by_project: dict[uuid.UUID, int]
+    cost_by_project: dict[uuid.UUID, Decimal]
 
 
 class ProjectRepository:
@@ -63,6 +74,89 @@ class ProjectRepository:
         project.lifecycle_stage = lifecycle_stage
         session.flush()
         return project
+
+    def get_overview_aggregates(self, session: Session) -> OverviewAggregates:
+        projects = self.list_all(session)
+        if not projects:
+            return OverviewAggregates(
+                projects=[],
+                latest_runs_by_project={},
+                task_counts_by_project={},
+                pending_gates_by_project={},
+                tokens_by_project={},
+                cost_by_project={},
+            )
+
+        ranked_runs = select(
+            WorkflowRun.id.label("run_id"),
+            func.row_number()
+            .over(
+                partition_by=WorkflowRun.project_id,
+                order_by=(WorkflowRun.started_at.desc(), WorkflowRun.id.desc()),
+            )
+            .label("rn"),
+        ).subquery()
+        latest_runs = list(
+            session.scalars(
+                select(WorkflowRun)
+                .join(ranked_runs, WorkflowRun.id == ranked_runs.c.run_id)
+                .where(ranked_runs.c.rn == 1)
+            )
+        )
+        latest_runs_by_project: dict[uuid.UUID, WorkflowRun] = {}
+        for run in latest_runs:
+            existing = latest_runs_by_project.get(run.project_id)
+            if existing is None or (run.started_at or datetime.min.replace(tzinfo=UTC)) >= (
+                existing.started_at or datetime.min.replace(tzinfo=UTC)
+            ):
+                latest_runs_by_project[run.project_id] = run
+
+        task_counts_by_project: dict[uuid.UUID, dict[str, int]] = {}
+        task_rows = session.execute(
+            select(Task.project_id, Task.status, func.count(Task.id)).group_by(
+                Task.project_id, Task.status
+            )
+        ).all()
+        for pid, status_val, count_val in task_rows:
+            bucket = task_counts_by_project.setdefault(pid, {})
+            bucket[str(status_val)] = int(count_val or 0)
+
+        pending_gates_by_project: dict[uuid.UUID, int] = {}
+        gate_rows = session.execute(
+            select(ApprovalGate.project_id, func.count(ApprovalGate.id))
+            .where(ApprovalGate.status == "pending")
+            .group_by(ApprovalGate.project_id)
+        ).all()
+        for pid, count_val in gate_rows:
+            pending_gates_by_project[pid] = int(count_val or 0)
+
+        tokens_by_project: dict[uuid.UUID, int] = {}
+        cost_by_project: dict[uuid.UUID, Decimal] = {}
+        usage_rows = session.execute(
+            select(
+                TokenUsage.project_id,
+                func.coalesce(func.sum(TokenUsage.prompt_tokens + TokenUsage.completion_tokens), 0),
+                func.coalesce(func.sum(TokenUsage.cost_usd), Decimal("0.000000")),
+            ).group_by(TokenUsage.project_id)
+        ).all()
+        for pid, tok_val, cost_val in usage_rows:
+            tokens_by_project[pid] = int(tok_val or 0)
+            cost_by_project[pid] = (
+                cost_val
+                if isinstance(cost_val, Decimal)
+                else Decimal(str(cost_val))
+                if cost_val is not None
+                else Decimal("0.000000")
+            )
+
+        return OverviewAggregates(
+            projects=projects,
+            latest_runs_by_project=latest_runs_by_project,
+            task_counts_by_project=task_counts_by_project,
+            pending_gates_by_project=pending_gates_by_project,
+            tokens_by_project=tokens_by_project,
+            cost_by_project=cost_by_project,
+        )
 
 
 class ArtifactRepository:
