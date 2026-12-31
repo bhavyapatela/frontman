@@ -1,20 +1,28 @@
+import asyncio
 from decimal import Decimal
 from enum import StrEnum
+from types import SimpleNamespace
+from typing import Any
+from uuid import uuid4
 
+import groq
+import httpx
 import pytest
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, SecretStr
 
 from frontman.agents.architect import _ArchitectPayload
 from frontman.agents.implementer import _ImplementerPayload
 from frontman.agents.planner import _PlannerPayload
 from frontman.agents.task_planner import _TaskPlanPayload
 from frontman.llm import (
+    BudgetedLLMClient,
     CircuitBreaker,
     CircuitBreakerOpenError,
     CircuitState,
     CostEstimate,
     CostEstimator,
     DeterministicMockProvider,
+    GroqAdapter,
     LLMInvalidResponseError,
     LLMMessage,
     LLMProvider,
@@ -22,10 +30,12 @@ from frontman.llm import (
     LLMServerError,
     MessageRole,
     ModelPricing,
+    TokenBudgetExceeded,
     complete_with_repair,
     extract_json_payload,
     validate_structured_output,
 )
+from frontman.llm.circuit_breaker import CircuitBreakerSnapshot
 
 
 def test_cost_estimator_groq_known_models_and_mock() -> None:
@@ -234,3 +244,207 @@ async def test_deterministic_mock_provider_fault_injection_and_queue() -> None:
 
     resp = await provider.complete(req)
     assert resp.content == "custom-ok"
+
+
+@pytest.mark.asyncio
+async def test_circuit_breaker_snapshot_telemetry_and_in_flight_probe() -> None:
+    now = 50.0
+
+    def clock() -> float:
+        return now
+
+    breaker = CircuitBreaker(
+        failure_threshold=2,
+        recovery_timeout_seconds=10.0,
+        clock=clock,
+        provider_name="groq",
+    )
+
+    initial = breaker.snapshot()
+    assert isinstance(initial, CircuitBreakerSnapshot)
+    assert initial.provider_name == "groq"
+    assert initial.state == CircuitState.CLOSED
+    assert initial.failure_count == 0
+    assert initial.failure_threshold == 2
+    assert initial.recovery_timeout_seconds == 10.0
+    assert initial.half_open_in_flight is False
+
+    async def fail() -> str:
+        raise RuntimeError("boom")
+
+    with pytest.raises(RuntimeError):
+        await breaker.call(fail)
+    assert breaker.snapshot().failure_count == 1
+    assert breaker.snapshot().state == CircuitState.CLOSED
+
+    with pytest.raises(RuntimeError):
+        await breaker.call(fail)
+    open_snap = breaker.snapshot()
+    assert open_snap.state == CircuitState.OPEN
+    assert open_snap.failure_count == 2
+    assert open_snap.half_open_in_flight is False
+
+    # Move past cooldown into HALF_OPEN and hold an in-flight probe
+    now = 61.0
+    probe_started = asyncio.Event()
+    release_probe = asyncio.Event()
+
+    async def slow_probe() -> str:
+        probe_started.set()
+        await release_probe.wait()
+        return "probe-ok"
+
+    probe_task = asyncio.create_task(breaker.call(slow_probe))
+    await probe_started.wait()
+
+    in_flight_snap = breaker.snapshot()
+    assert in_flight_snap.state == CircuitState.HALF_OPEN
+    assert in_flight_snap.half_open_in_flight is True
+
+    with pytest.raises(CircuitBreakerOpenError):
+        await breaker.call(slow_probe)
+
+    release_probe.set()
+    assert await probe_task == "probe-ok"
+
+    closed_snap = breaker.snapshot()
+    assert closed_snap.state == CircuitState.CLOSED
+    assert closed_snap.failure_count == 0
+    assert closed_snap.half_open_in_flight is False
+
+
+class _ResilienceBudgetStore:
+    def __init__(self, limit: int) -> None:
+        self.limit = limit
+        self.used = 0
+        self.reservations: dict[Any, int] = {}
+        self.released_count = 0
+        self.reconciled_count = 0
+
+    def reserve(self, *, project_id: Any, task_id: Any, estimated_tokens: int) -> Any:
+        _ = (project_id, task_id)
+        if self.used + sum(self.reservations.values()) + estimated_tokens > self.limit:
+            raise TokenBudgetExceeded("Budget exceeded")
+        rid = uuid4()
+        self.reservations[rid] = estimated_tokens
+        return rid
+
+    def reconcile(self, *, reservation_id: Any, actual_tokens: int, usage_estimated: bool) -> None:
+        _ = usage_estimated
+        self.reservations.pop(reservation_id, None)
+        self.used += actual_tokens
+        self.reconciled_count += 1
+
+    def release(self, *, reservation_id: Any) -> None:
+        if reservation_id in self.reservations:
+            self.reservations.pop(reservation_id)
+            self.released_count += 1
+
+
+@pytest.mark.asyncio
+async def test_groq_adapter_single_call_circuit_breaker_and_budgeted_client_integration() -> None:
+    now = 100.0
+
+    def clock() -> float:
+        return now
+
+    http_req = httpx.Request("POST", "https://api.groq.com/openai/v1/chat/completions")
+    http_resp = httpx.Response(503, request=http_req)
+    server_err = groq.InternalServerError("outage", response=http_resp, body=None)
+
+    outcomes: list[Any] = [
+        server_err,
+        server_err,
+        server_err,
+        server_err,
+        SimpleNamespace(
+            model="llama-3.3-70b-versatile",
+            choices=[
+                SimpleNamespace(
+                    message=SimpleNamespace(content="recovered"),
+                    finish_reason="stop",
+                )
+            ],
+            usage=SimpleNamespace(prompt_tokens=12, completion_tokens=8, total_tokens=20),
+        ),
+    ]
+    calls: list[dict[str, Any]] = []
+
+    class _Completions:
+        async def create(self, **kwargs: Any) -> Any:
+            calls.append(kwargs)
+            outcome = outcomes.pop(0)
+            if isinstance(outcome, Exception):
+                raise outcome
+            return outcome
+
+    async def no_sleep(_: float) -> None:
+        return None
+
+    breaker = CircuitBreaker(
+        failure_threshold=2,
+        recovery_timeout_seconds=15.0,
+        clock=clock,
+        provider_name="groq",
+    )
+    adapter = GroqAdapter(
+        api_key=SecretStr("secret-key"),
+        max_retries=1,
+        client=SimpleNamespace(chat=SimpleNamespace(completions=_Completions())),
+        sleep_fn=no_sleep,
+        circuit_breaker=breaker,
+    )
+    assert adapter.circuit_breaker is breaker
+
+    store = _ResilienceBudgetStore(limit=500)
+    recorded_statuses: list[str] = []
+
+    def record_usage(**payload: Any) -> None:
+        recorded_statuses.append(str(payload["status"]))
+
+    client = BudgetedLLMClient(
+        provider=adapter,
+        store=store,
+        usage_recorder=record_usage,
+    )
+    req = LLMRequest(
+        messages=[LLMMessage(role=MessageRole.USER, content="hello")],
+        max_tokens=50,
+    )
+    project_id = uuid4()
+
+    # First call fails after 1 retry (2 client calls), counting as 1 breaker failure
+    with pytest.raises(LLMServerError):
+        await client.complete(req, project_id=project_id)
+    assert len(calls) == 2
+    assert breaker.snapshot().failure_count == 1
+    assert breaker.snapshot().state == CircuitState.CLOSED
+    assert store.reservations == {}
+    assert store.released_count == 1
+
+    # Second call fails after 1 retry (2 more client calls), tripping breaker to OPEN
+    with pytest.raises(LLMServerError):
+        await client.complete(req, project_id=project_id)
+    assert len(calls) == 4
+    assert breaker.snapshot().state == CircuitState.OPEN
+    assert store.reservations == {}
+    assert store.released_count == 2
+
+    # Third call while OPEN fails fast without hitting Groq client and releases reservation
+    with pytest.raises(CircuitBreakerOpenError):
+        await client.complete(req, project_id=project_id)
+    assert len(calls) == 4
+    assert store.reservations == {}
+    assert store.released_count == 3
+
+    # Cooldown elapses -> HALF_OPEN probe succeeds, recovers breaker, reconciles tokens
+    now = 116.0
+    assert breaker.snapshot().state == CircuitState.HALF_OPEN
+    resp = await client.complete(req, project_id=project_id)
+    assert resp.content == "recovered"
+    assert len(calls) == 5
+    assert breaker.snapshot().state == CircuitState.CLOSED
+    assert breaker.snapshot().failure_count == 0
+    assert store.used == 20
+    assert store.reconciled_count == 1
+    assert recorded_statuses == ["failed", "failed", "failed", "succeeded"]

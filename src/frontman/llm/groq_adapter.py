@@ -60,6 +60,10 @@ class GroqAdapter:
             max_retries=0,
         )
 
+    @property
+    def circuit_breaker(self) -> CircuitBreaker | None:
+        return self._circuit_breaker
+
     async def complete(self, request: LLMRequest) -> LLMResponse:
         model = request.model or self._default_model
         payload: dict[str, Any] = {
