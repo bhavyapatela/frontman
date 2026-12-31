@@ -39,6 +39,24 @@ Artifacts are versioned by project and type and carry canonical SHA-256 checksum
 
 These controls reduce risk but do not replace OS permissions, database access controls, or human review of approval gates.
 
+## Local Control Center
+
+The optional HTTP adapter in `frontman.api.app` calls the same `FactoryOrchestrator` used by the CLI and serializes existing Pydantic summaries and persisted log records. It does not introduce a second workflow engine or store. `frontman serve` binds the service to `127.0.0.1`; the API has no user authentication or role model.
+
+The separate Next.js frontend reads and mutates state through that API. It polls persisted project, task, approval, log, artifact, and usage records. Token charts are based on the bounded latest-record usage response. Agent presence, push events, worktree diffs, artifact contents, stage durations, and complete historical cost series are not currently exposed capabilities.
+
+```mermaid
+flowchart LR
+    CLI[Typer CLI] --> Factory[FactoryOrchestrator]
+    Browser[Next.js Control Center] --> API[Local HTTP adapter]
+    API --> Factory
+    Factory --> Workflow[Workflow and agents]
+    Factory --> Repos[Repositories]
+    Repos --> DB[(PostgreSQL)]
+    Workflow --> Workspace[Git worktrees and verification]
+    Workspace --> Repos
+```
+
 ## Verification state
 
-The repository currently records static verification. Runtime tests, strict type checking, and PostgreSQL migration/integration execution must be reported separately with their actual results. See [VERIFICATION_BACKLOG.md](VERIFICATION_BACKLOG.md).
+Verification evidence is mixed and must be reported by check rather than as a single status. Ruff checks and formatting pass, and focused Python tests cover selected CLI, workflow, and usage behavior. The API contract module is skipped when the optional FastAPI dependency is unavailable; API and browser runtime checks remain unverified in that environment. Strict type checking and PostgreSQL migration/integration execution also require separate evidence and an isolated test database. See [VERIFICATION_BACKLOG.md](VERIFICATION_BACKLOG.md).
