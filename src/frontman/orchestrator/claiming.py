@@ -7,6 +7,7 @@ from sqlalchemy.orm import Session
 
 from frontman.core.errors import DatabaseError, ValidationError, WorkflowError
 from frontman.db.models import Task, task_dependencies
+from frontman.db.repositories import ExecutionLogRepository
 
 VALID_TASK_STATUSES: frozenset[str] = frozenset(
     {
@@ -160,3 +161,68 @@ def release_claim(
         to_status=to_status,
         clear_claim=True,
     )
+
+
+def complete_task(session: Session, task_id: uuid.UUID) -> Task:
+    return transition_task_status(
+        session,
+        task_id,
+        expected_from=("integrating", "verified"),
+        to_status="completed",
+    )
+
+
+def fail_task(
+    session: Session,
+    task_id: uuid.UUID,
+    reason: str,
+    *,
+    max_retries: int = 2,
+    log_repo: ExecutionLogRepository | None = None,
+) -> Task:
+    if max_retries < 0:
+        raise ValidationError(
+            "max_retries must be >= 0.",
+            code="INVALID_MAX_RETRIES",
+            context={"max_retries": max_retries},
+        )
+
+    task = session.get(Task, task_id)
+    if task is None:
+        raise DatabaseError(
+            f"Task {task_id} not found.",
+            code="TASK_NOT_FOUND",
+            recoverable=False,
+            context={"task_id": str(task_id)},
+        )
+
+    if task.retry_count < max_retries:
+        task.retry_count += 1
+        target_status = "pending"
+        action = "task_requeued"
+    else:
+        target_status = "failed"
+        action = "task_failed"
+
+    transition_task_status(
+        session,
+        task_id,
+        to_status=target_status,
+        clear_claim=True,
+    )
+    repo = log_repo or ExecutionLogRepository()
+    repo.append(
+        session,
+        project_id=task.project_id,
+        task_id=task.id,
+        agent_role="scheduler",
+        action=action,
+        status=target_status,
+        details={
+            "reason": reason,
+            "retry_count": task.retry_count,
+            "max_retries": max_retries,
+        },
+    )
+    session.flush()
+    return task
