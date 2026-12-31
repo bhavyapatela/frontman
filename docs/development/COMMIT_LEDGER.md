@@ -3,7 +3,7 @@
 Every commit on `main` is recorded below with all 7 required R1 fields:
 `mission_number`, `full_hash`, `commit_message`, `phase`, `affected_files`, `engineering_purpose`, `verification_status`.
 
-> **Note on Ledger Commit (#195):** This ledger indexes commits `1` through `194` (`78d16743365ff31158c0207d5e4aaed841a281b9`). Commit `#195` cannot record its own post-commit SHA-1 hash inside itself and will be indexed in the next ledger update.
+> **Note on Ledger Commit (#197):** This ledger indexes commits `1` through `196` (`f94a98b40c28a66363b0ca4471a3c16df83f7adf`). Commit `#197` cannot record its own post-commit SHA-1 hash inside itself and will be indexed in the next ledger update.
 
 | mission_number | full_hash | commit_message | phase | affected_files | engineering_purpose | verification_status |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -201,3 +201,5 @@ Every commit on `main` is recorded below with all 7 required R1 fields:
 | 192 | `05ed473c2303009e1344c253ac8542eb3abe4177` | `docs(mission): record Wave 3a integration in mission and commit ledger` | Wave 3a Governance | `docs/development/{COMMIT_LEDGER,FRONTMAN_MISSION,VERIFICATION_BACKLOG}.md` | Record Wave 3a integration, verification state, and commit ledger coverage | `STATIC_VERIFIED` |
 | 193 | `d742be915346ab949834982dad408670c1b6d326` | `feat(cli): add complete factory command surface` | Phase L | `src/frontman/cli/app.py`, `tests/test_cli.py` | Add the 14 planned CLI commands with structured output, validation, and service-backed operations | `STATIC_VERIFIED` |
 | 194 | `78d16743365ff31158c0207d5e4aaed841a281b9` | `docs(mission): add guides and deterministic todo example` | Phase M and verification tracking | `docs/development/{ARCHITECTURE,CLI_REFERENCE,DEVELOPER_GUIDE,FRONTMAN_MISSION,VERIFICATION_BACKLOG}.md`, `examples/todo_api_mission/` | Document the implemented architecture and CLI, provide a deterministic mission walkthrough, and record local verification blockers | `STATIC_VERIFIED` |
+| 195 | `4101d2c5fcffa7a63e3b034a437c23284570b27a` | `docs(ledger): index CLI and mission completion work` | Governance | `docs/development/COMMIT_LEDGER.md` | Index the CLI, documentation, and mission example commits | `STATIC_VERIFIED` |
+| 196 | `f94a98b40c28a66363b0ca4471a3c16df83f7adf` | `fix(cli): report database connectivity failures` | Phase L and M | `README.md`, `docs/development/{FRONTMAN_MISSION,VERIFICATION_BACKLOG}.md`, `src/frontman/cli/app.py`, `tests/test_cli.py` | Make `doctor` fail when the database ping fails, cover the outage path, and update usage and verification guidance | `STATIC_VERIFIED` |
