@@ -1,5 +1,6 @@
 import os
 import subprocess
+import sys
 from pathlib import Path
 
 from pydantic import BaseModel
@@ -53,6 +54,24 @@ class CommandRunner:
     def _build_safe_env(self) -> dict[str, str]:
         return {k: v for k, v in os.environ.items() if k.upper() in _SAFE_ENV_KEYS}
 
+    def _terminate_process_tree(self, proc: subprocess.Popen[str]) -> None:
+        if sys.platform == "win32":
+            try:
+                subprocess.run(
+                    ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                    capture_output=True,
+                    text=True,
+                    shell=False,
+                    check=False,
+                    timeout=5,
+                )
+            except Exception:
+                pass
+        try:
+            proc.kill()
+        except OSError:
+            pass
+
     def run(
         self,
         command: list[str],
@@ -69,32 +88,39 @@ class CommandRunner:
 
         timeout = timeout_seconds if timeout_seconds is not None else self._default_timeout
         try:
-            proc = subprocess.run(
+            proc = subprocess.Popen(
                 command,
                 cwd=str(cwd),
                 env=self._build_safe_env(),
-                capture_output=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
                 text=True,
-                timeout=timeout,
+                encoding="utf-8",
+                errors="replace",
                 shell=False,
-                check=False,
             )
+        except OSError as exc:
+            raise CommandExecutionError(f"Failed to execute command '{command[0]}': {exc}") from exc
+
+        try:
+            stdout, stderr = proc.communicate(timeout=timeout)
             return CommandResult(
                 command=command,
-                returncode=proc.returncode,
-                stdout=proc.stdout,
-                stderr=proc.stderr,
+                returncode=proc.returncode if proc.returncode is not None else 0,
+                stdout=stdout,
+                stderr=stderr,
                 timed_out=False,
             )
-        except subprocess.TimeoutExpired as exc:
+        except subprocess.TimeoutExpired:
+            self._terminate_process_tree(proc)
+            try:
+                out, err = proc.communicate(timeout=2)
+            except Exception:
+                out, err = "", ""
             return CommandResult(
                 command=command,
                 returncode=-1,
-                stdout=exc.stdout.decode("utf-8", errors="replace")
-                if isinstance(exc.stdout, bytes)
-                else (exc.stdout or ""),
-                stderr=exc.stderr.decode("utf-8", errors="replace")
-                if isinstance(exc.stderr, bytes)
-                else (exc.stderr or ""),
+                stdout=out or "",
+                stderr=err or "",
                 timed_out=True,
             )
