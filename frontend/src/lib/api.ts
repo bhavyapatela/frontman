@@ -41,6 +41,52 @@ export type Artifact = {
   created_at: string;
 };
 
+export type ArtifactDetail = Artifact & {
+  content: string;
+};
+
+export type Checkpoint = {
+  id: string;
+  run_id: string;
+  project_id: string;
+  step_index: number;
+  stage: string;
+  checksum: string;
+  created_at: string;
+};
+
+export type VerificationCheck = {
+  name: string;
+  status: string;
+  returncode?: number | null;
+  output?: string;
+  command?: string[];
+};
+
+export type VerificationEvidence = {
+  artifact_id: string;
+  version: number;
+  checksum: string;
+  integrity_valid: boolean | null;
+  decision: string;
+  summary: string;
+  checks: VerificationCheck[];
+  missing_capabilities: string[];
+  created_at: string;
+};
+
+export type TaskDiff = {
+  task_id: string;
+  project_id: string;
+  branch_name: string;
+  worktree_path: string;
+  base_branch: string;
+  changed_files: string[];
+  diff_stat: string;
+  patch: string;
+  truncated: boolean;
+};
+
 export type LogEntry = {
   id: string;
   project_id: string;
@@ -150,6 +196,18 @@ export const api = {
     }),
   artifacts: (id: string, verify = false) =>
     request<Artifact[]>(`/api/projects/${id}/artifacts?verify_checksums=${verify}`),
+  artifactDetail: (projectId: string, artifactId: string, verify = true) =>
+    request<ArtifactDetail>(
+      `/api/projects/${projectId}/artifacts/${artifactId}?verify_checksum=${verify}`,
+    ),
+  checkpoints: (projectId: string, limit = 100) =>
+    request<Checkpoint[]>(`/api/projects/${projectId}/checkpoints?limit=${limit}`),
+  verification: (projectId: string) =>
+    request<VerificationEvidence[]>(`/api/projects/${projectId}/verification`),
+  taskDiff: (projectId: string, taskId: string, baseBranch = "frontman/integration") =>
+    request<TaskDiff>(
+      `/api/projects/${projectId}/tasks/${taskId}/diff?base_branch=${encodeURIComponent(baseBranch)}`,
+    ),
   logs: (id: string, security = false, limit = 50) =>
     request<LogEntry[]>(`/api/projects/${id}/logs?security=${security}&limit=${limit}`),
   usage: (id: string, limit = 500) => request<TokenUsage[]>(`/api/projects/${id}/usage?limit=${limit}`),
