@@ -7,9 +7,12 @@ import {
   ArrowUpRight,
   Box,
   CheckCircle2,
+  ChevronDown,
+  ChevronRight,
   CirclePlay,
   FileCheck2,
   GitBranch,
+  GitCompare,
   History,
   RotateCcw,
   ShieldCheck,
@@ -34,7 +37,23 @@ export default function ProjectDetailPage() {
   const verification = useQuery({ queryKey: ["verification", projectId], queryFn: () => api.verification(projectId), enabled: Boolean(projectId), refetchInterval: 15_000 });
   const logs = useQuery({ queryKey: ["logs", projectId], queryFn: () => api.logs(projectId, false, 12), enabled: Boolean(projectId), refetchInterval: 10_000 });
   const securityLogs = useQuery({ queryKey: ["security-logs", projectId], queryFn: () => api.logs(projectId, true, 12), enabled: Boolean(projectId), refetchInterval: 15_000 });
+
   const [idea, setIdea] = useState("");
+  const [selectedArtifactId, setSelectedArtifactId] = useState<string | null>(null);
+  const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
+
+  const artifactDetail = useQuery({
+    queryKey: ["artifact-detail", projectId, selectedArtifactId],
+    queryFn: () => api.artifactDetail(projectId, selectedArtifactId!, true),
+    enabled: Boolean(projectId && selectedArtifactId),
+  });
+
+  const taskDiff = useQuery({
+    queryKey: ["task-diff", projectId, selectedTaskId],
+    queryFn: () => api.taskDiff(projectId, selectedTaskId!),
+    enabled: Boolean(projectId && selectedTaskId),
+  });
+
   const refreshProject = async () => {
     await Promise.all([
       queryClient.invalidateQueries({ queryKey: ["project", projectId] }),
@@ -42,6 +61,8 @@ export default function ProjectDetailPage() {
       queryClient.invalidateQueries({ queryKey: ["artifacts", projectId] }),
       queryClient.invalidateQueries({ queryKey: ["checkpoints", projectId] }),
       queryClient.invalidateQueries({ queryKey: ["verification", projectId] }),
+      queryClient.invalidateQueries({ queryKey: ["artifact-detail", projectId] }),
+      queryClient.invalidateQueries({ queryKey: ["task-diff", projectId] }),
       queryClient.invalidateQueries({ queryKey: ["logs", projectId] }),
       queryClient.invalidateQueries({ queryKey: ["security-logs", projectId] }),
       queryClient.invalidateQueries({ queryKey: ["overview"] }),
@@ -145,13 +166,66 @@ export default function ProjectDetailPage() {
               {tasks.isLoading && <LoadingBlock label="Loading tasks" />}
               {tasks.isError && <ErrorPanel message={tasks.error.message} onRetry={() => void tasks.refetch()} />}
               {tasks.data && tasks.data.length === 0 && <EmptyPanel title="No tasks recorded" detail="Tasks will appear here after FRONTMAN plans this project." />}
-              {tasks.data && tasks.data.length > 0 && <div className="task-list">{tasks.data.map((task) => (
-                <div className="task-row" key={task.id}>
-                  <span className="task-status-mark"><span className="status-dot" /></span>
-                  <div className="task-copy"><strong>{task.title}</strong><span>{task.branch_name ?? "No branch assigned"}{task.retry_count > 0 ? ` · ${task.retry_count} retries` : ""}</span></div>
-                  <StatusBadge status={task.status} />
+              {tasks.data && tasks.data.length > 0 && (
+                <div className="task-list">
+                  {tasks.data.map((task) => {
+                    const isSelected = selectedTaskId === task.id;
+                    const canInspectDiff = Boolean(task.branch_name);
+                    return (
+                      <div key={task.id}>
+                        <div className="task-row">
+                          <span className="task-status-mark"><span className="status-dot" /></span>
+                          <div className="task-copy">
+                            <strong>{task.title}</strong>
+                            <span>{task.branch_name ?? "No branch assigned"}{task.retry_count > 0 ? ` · ${task.retry_count} retries` : ""}</span>
+                          </div>
+                          <StatusBadge status={task.status} />
+                          {canInspectDiff && (
+                            <Button
+                              size="small"
+                              onClick={() => setSelectedTaskId(isSelected ? null : task.id)}
+                              aria-expanded={isSelected}
+                            >
+                              <GitCompare size={13} />
+                              {isSelected ? "Hide diff" : "Diff"}
+                            </Button>
+                          )}
+                        </div>
+                        {isSelected && (
+                          <div className="rounded border border-[var(--border)] bg-[var(--surface-raised)] p-3 my-2 text-xs">
+                            {taskDiff.isLoading && <LoadingBlock label="Loading task diff" />}
+                            {taskDiff.isError && <ErrorPanel message={taskDiff.error.message} onRetry={() => void taskDiff.refetch()} />}
+                            {taskDiff.data && (
+                              <div className="space-y-2">
+                                <div className="flex flex-wrap items-center justify-between gap-2 text-[var(--text-secondary)]">
+                                  <span><code>{taskDiff.data.branch_name}</code> → <code>{taskDiff.data.base_branch}</code></span>
+                                  <span>{taskDiff.data.changed_files.length} changed file(s)</span>
+                                </div>
+                                {taskDiff.data.changed_files.length > 0 && (
+                                  <ul className="list-disc pl-4 text-[var(--text-muted)] font-mono">
+                                    {taskDiff.data.changed_files.map((file) => (
+                                      <li key={file}>{file}</li>
+                                    ))}
+                                  </ul>
+                                )}
+                                {taskDiff.data.diff_stat && (
+                                  <pre className="overflow-x-auto rounded border border-[var(--border-soft)] bg-[var(--canvas)] p-2 font-mono text-[11px] text-[var(--text-secondary)]">{taskDiff.data.diff_stat}</pre>
+                                )}
+                                {taskDiff.data.patch && (
+                                  <pre className="max-h-72 overflow-auto rounded border border-[var(--border-soft)] bg-[var(--canvas)] p-2 font-mono text-[11px] text-[var(--text)]">{taskDiff.data.patch}</pre>
+                                )}
+                                {taskDiff.data.truncated && (
+                                  <div className="text-[11px] text-[var(--amber)]">Diff patch truncated to configured limit.</div>
+                                )}
+                              </div>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
                 </div>
-              ))}</div>}
+              )}
             </section>
 
             <section className="surface detail-section">
@@ -159,13 +233,50 @@ export default function ProjectDetailPage() {
               {artifacts.isLoading && <LoadingBlock label="Checking artifact records" />}
               {artifacts.isError && <ErrorPanel message={artifacts.error.message} onRetry={() => void artifacts.refetch()} />}
               {artifacts.data && artifacts.data.length === 0 && <EmptyPanel title="No artifacts recorded" detail="Generated specifications and reports will appear here." />}
-              {artifacts.data && artifacts.data.length > 0 && <div className="artifact-list">{artifacts.data.map((artifact) => (
-                <div className="artifact-row" key={artifact.id}>
-                  <span className="artifact-icon"><FileCheck2 size={15} /></span>
-                  <div className="artifact-copy"><strong>{artifact.type.replaceAll("_", " ")} <small>v{artifact.version}</small></strong><span className="artifact-checksum">{artifact.checksum}</span></div>
-                  <span className={`integrity-tag ${artifact.integrity_valid ? "integrity-good" : "integrity-bad"}`}>{artifact.integrity_valid ? "verified" : "invalid"}</span>
+              {artifacts.data && artifacts.data.length > 0 && (
+                <div className="artifact-list">
+                  {artifacts.data.map((artifact) => {
+                    const isOpen = selectedArtifactId === artifact.id;
+                    return (
+                      <div key={artifact.id}>
+                        <div className="artifact-row">
+                          <span className="artifact-icon"><FileCheck2 size={15} /></span>
+                          <div className="artifact-copy">
+                            <strong>{artifact.type.replaceAll("_", " ")} <small>v{artifact.version}</small></strong>
+                            <span className="artifact-checksum">{artifact.checksum}</span>
+                          </div>
+                          <span className={`integrity-tag ${artifact.integrity_valid ? "integrity-good" : "integrity-bad"}`}>
+                            {artifact.integrity_valid ? "verified" : "invalid"}
+                          </span>
+                          <Button
+                            size="small"
+                            onClick={() => setSelectedArtifactId(isOpen ? null : artifact.id)}
+                            aria-expanded={isOpen}
+                          >
+                            {isOpen ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+                            {isOpen ? "Hide" : "View"}
+                          </Button>
+                        </div>
+                        {isOpen && (
+                          <div className="rounded border border-[var(--border)] bg-[var(--surface-raised)] p-3 my-2 text-xs">
+                            {artifactDetail.isLoading && <LoadingBlock label="Loading persisted artifact content" />}
+                            {artifactDetail.isError && <ErrorPanel message={artifactDetail.error.message} onRetry={() => void artifactDetail.refetch()} />}
+                            {artifactDetail.data && (
+                              <div className="space-y-2">
+                                <div className="flex flex-wrap items-center justify-between gap-2 text-[var(--text-muted)]">
+                                  <span>Recorded {formatDate(artifactDetail.data.created_at)}</span>
+                                  <span>Approved: {artifactDetail.data.is_approved ? "yes" : "no"}</span>
+                                </div>
+                                <pre className="max-h-80 overflow-auto whitespace-pre-wrap rounded border border-[var(--border-soft)] bg-[var(--canvas)] p-3 font-mono text-[11px] text-[var(--text)]">{artifactDetail.data.content}</pre>
+                              </div>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
                 </div>
-              ))}</div>}
+              )}
             </section>
           </div>
 
