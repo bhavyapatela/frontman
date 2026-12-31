@@ -39,7 +39,7 @@ from frontman.orchestrator.state import (
     WorkflowState,
     compute_checkpoint_checksum,
 )
-from frontman.security.audit import SecurityAuditService
+from frontman.security.audit import AuditSeverity, SecurityAuditService
 
 
 class FrontmanWorkflow:
@@ -495,16 +495,200 @@ class FrontmanWorkflow:
         working = self._ensure_run_record(working)
         return await self._graph.run(working)
 
+    def _approve_stage_artifacts(
+        self,
+        session: Session | None,
+        state: WorkflowState,
+        artifact_types: tuple[ArtifactType, ...],
+    ) -> None:
+        for art_type in artifact_types:
+            art_id = state.artifact_ids.get(art_type.value)
+            if art_id is not None and (
+                self._artifact_service.get_artifact(session, art_id) is not None
+            ):
+                self._artifact_service.approve_artifact(session, art_id, approved=True)
+
+    def _resolve_pending_gate(
+        self,
+        session: Session | None,
+        gate_id: UUID | None,
+        *,
+        approved: bool,
+        feedback: str | None,
+    ) -> None:
+        if gate_id is None:
+            return
+        gate = self._approval_manager.get_gate(session, gate_id)
+        if gate is not None and gate.status == "pending":
+            self._approval_manager.resolve_gate(
+                session,
+                gate_id=gate_id,
+                approved=approved,
+                feedback=feedback,
+            )
+
+    def escalate_high_risk(
+        self,
+        state: WorkflowState,
+        *,
+        reason: str,
+        resume_stage: WorkflowStage | None = None,
+        task_id: UUID | None = None,
+    ) -> WorkflowState:
+        """Pause workflow at ``GATE_HIGH_RISK`` unless already approved for resumption."""
+        working = state.model_copy(deep=True)
+        if working.high_risk_approved:
+            working.high_risk_approved = False
+            working.high_risk_reason = None
+            working.resume_stage = None
+            return working
+
+        working.resume_stage = resume_stage or working.stage
+        working.high_risk_reason = reason
+        working.high_risk_approved = False
+        working.stage = WorkflowStage.GATE_HIGH_RISK
+
+        if self._session_factory is not None:
+            working = self._ensure_run_record(working)
+            with session_scope(self._session_factory) as session:
+                gate = self._approval_manager.ensure_pending_gate(
+                    session,
+                    project_id=working.project_id,
+                    gate_type=GateType.HIGH_RISK,
+                    task_id=task_id,
+                )
+                working.pending_gate_id = gate.id
+                if self._audit_service is not None:
+                    self._audit_service.record_event(
+                        event_type="high_risk_escalation",
+                        decision="require_approval",
+                        reason=reason,
+                        actor="workflow",
+                        severity=AuditSeverity.HIGH,
+                        project_id=working.project_id,
+                        task_id=task_id,
+                        details={"resume_stage": working.resume_stage.value},
+                        session=session,
+                    )
+                self._sync_run_status(session, working)
+                self._persist_checkpoint(session, working)
+            return working
+
+        gate = self._approval_manager.ensure_pending_gate(
+            None,
+            project_id=working.project_id,
+            gate_type=GateType.HIGH_RISK,
+            task_id=task_id,
+        )
+        working.pending_gate_id = gate.id
+        if self._audit_service is not None:
+            self._audit_service.record_event(
+                event_type="high_risk_escalation",
+                decision="require_approval",
+                reason=reason,
+                actor="workflow",
+                severity=AuditSeverity.HIGH,
+                project_id=working.project_id,
+                task_id=task_id,
+                details={"resume_stage": working.resume_stage.value},
+            )
+        self._persist_checkpoint(None, working)
+        return working
+
     def apply_gate_decision(
         self, state: WorkflowState, *, approved: bool, feedback: str | None = None
     ) -> WorkflowState:
         working = state.model_copy(deep=True)
+        gate_stage = working.stage
+        gate_id = working.pending_gate_id
         working.pending_gate_id = None
         working.feedback = feedback
-        if working.stage == WorkflowStage.GATE_SPEC_ARCH:
-            working.stage = WorkflowStage.TASK_PLANNING if approved else WorkflowStage.PLANNING
-        elif working.stage == WorkflowStage.GATE_TASK_PLAN:
-            working.stage = WorkflowStage.DISPATCH if approved else WorkflowStage.TASK_PLANNING
-        elif working.stage == WorkflowStage.GATE_DELIVERY:
-            working.stage = WorkflowStage.DELIVERED if approved else WorkflowStage.DISPATCH
+
+        if gate_stage == WorkflowStage.GATE_SPEC_ARCH:
+            if approved:
+                working.stage = WorkflowStage.TASK_PLANNING
+            else:
+                working.iteration_count += 1
+                if working.iteration_count >= working.max_iterations:
+                    working.stage = WorkflowStage.FAILED
+                    working.last_error = (
+                        f"Maximum workflow iterations ({working.max_iterations}) exceeded."
+                    )
+                else:
+                    working.stage = WorkflowStage.PLANNING
+        elif gate_stage == WorkflowStage.GATE_TASK_PLAN:
+            if approved:
+                working.stage = WorkflowStage.DISPATCH
+            else:
+                working.iteration_count += 1
+                if working.iteration_count >= working.max_iterations:
+                    working.stage = WorkflowStage.FAILED
+                    working.last_error = (
+                        f"Maximum workflow iterations ({working.max_iterations}) exceeded."
+                    )
+                else:
+                    working.stage = WorkflowStage.TASK_PLANNING
+        elif gate_stage == WorkflowStage.GATE_HIGH_RISK:
+            if approved:
+                working.stage = working.resume_stage or WorkflowStage.VERIFY
+                working.high_risk_approved = True
+                working.resume_stage = None
+            else:
+                working.iteration_count += 1
+                if working.iteration_count >= working.max_iterations:
+                    working.stage = WorkflowStage.FAILED
+                    working.last_error = (
+                        f"Maximum workflow iterations ({working.max_iterations}) exceeded."
+                    )
+                else:
+                    working.stage = WorkflowStage.BLOCKED
+                    working.last_error = (
+                        feedback or working.high_risk_reason or "High-risk gate rejected."
+                    )
+        elif gate_stage == WorkflowStage.GATE_DELIVERY:
+            if approved:
+                working.stage = WorkflowStage.DELIVERED
+            else:
+                working.iteration_count += 1
+                if working.iteration_count >= working.max_iterations:
+                    working.stage = WorkflowStage.FAILED
+                    working.last_error = (
+                        f"Maximum workflow iterations ({working.max_iterations}) exceeded."
+                    )
+                else:
+                    working.stage = WorkflowStage.DISPATCH
+
+        if self._session_factory is not None:
+            with session_scope(self._session_factory) as session:
+                self._resolve_pending_gate(session, gate_id, approved=approved, feedback=feedback)
+                if approved and gate_stage == WorkflowStage.GATE_SPEC_ARCH:
+                    self._approve_stage_artifacts(
+                        session,
+                        working,
+                        (ArtifactType.REQUIREMENTS, ArtifactType.SPEC),
+                    )
+                elif approved and gate_stage == WorkflowStage.GATE_TASK_PLAN:
+                    self._approve_stage_artifacts(
+                        session,
+                        working,
+                        (ArtifactType.ARCHITECTURE, ArtifactType.TASK_PLAN),
+                    )
+                self._sync_run_status(session, working)
+                self._persist_checkpoint(session, working)
+            return working
+
+        self._resolve_pending_gate(None, gate_id, approved=approved, feedback=feedback)
+        if approved and gate_stage == WorkflowStage.GATE_SPEC_ARCH:
+            self._approve_stage_artifacts(
+                None,
+                working,
+                (ArtifactType.REQUIREMENTS, ArtifactType.SPEC),
+            )
+        elif approved and gate_stage == WorkflowStage.GATE_TASK_PLAN:
+            self._approve_stage_artifacts(
+                None,
+                working,
+                (ArtifactType.ARCHITECTURE, ArtifactType.TASK_PLAN),
+            )
+        self._persist_checkpoint(None, working)
         return working
