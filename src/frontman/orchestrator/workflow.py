@@ -543,7 +543,8 @@ class FrontmanWorkflow:
             working.resume_stage = None
             return working
 
-        working.resume_stage = resume_stage or working.stage
+        resolved_resume = resume_stage or working.stage
+        working.resume_stage = resolved_resume
         working.high_risk_reason = reason
         working.high_risk_approved = False
         working.stage = WorkflowStage.GATE_HIGH_RISK
@@ -567,7 +568,7 @@ class FrontmanWorkflow:
                         severity=AuditSeverity.HIGH,
                         project_id=working.project_id,
                         task_id=task_id,
-                        details={"resume_stage": working.resume_stage.value},
+                        details={"resume_stage": resolved_resume.value},
                         session=session,
                     )
                 self._sync_run_status(session, working)
@@ -590,7 +591,7 @@ class FrontmanWorkflow:
                 severity=AuditSeverity.HIGH,
                 project_id=working.project_id,
                 task_id=task_id,
-                details={"resume_stage": working.resume_stage.value},
+                details={"resume_stage": resolved_resume.value},
             )
         self._persist_checkpoint(None, working)
         return working
