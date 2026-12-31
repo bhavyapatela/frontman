@@ -23,7 +23,7 @@ _URL_PASSWORD_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://[^:/@\s]+:)([^@\s]+)(
 _SECRET_STR_RE = re.compile(r"SecretStr\((['\"]).*?\1\)")
 
 _UNSET: Any = object()
-_LOG_CONTEXT: ContextVar[dict[str, Any]] = ContextVar("frontman_log_context", default={})
+_LOG_CONTEXT: ContextVar[dict[str, Any] | None] = ContextVar("frontman_log_context", default=None)
 
 _VALID_LOG_LEVELS: dict[str, int] = {
     "DEBUG": logging.DEBUG,
@@ -113,7 +113,8 @@ class SecretRedactingFilter(logging.Filter):
 
 def get_log_context() -> dict[str, Any]:
     """Return a shallow copy of the active structured logging context."""
-    return dict(_LOG_CONTEXT.get())
+    current = _LOG_CONTEXT.get()
+    return dict(current) if current is not None else {}
 
 
 @contextmanager
@@ -126,7 +127,7 @@ def bind_log_context(
     **extra: Any,
 ) -> Iterator[dict[str, Any]]:
     """Bind structured correlation fields for the active async/sync context."""
-    updated = dict(_LOG_CONTEXT.get())
+    updated = get_log_context()
     bound_fields: dict[str, Any] = {
         "project_id": project_id,
         "run_id": run_id,
@@ -200,6 +201,10 @@ class TextFormatter(logging.Formatter):
         return line
 
 
+class _FrontmanStreamHandler(logging.StreamHandler[TextIO]):
+    """Internal stream handler marker for idempotent logging configuration."""
+
+
 def configure_logging(
     level: str = "INFO",
     fmt: str = "json",
@@ -230,11 +235,10 @@ def configure_logging(
 
     root_logger = logging.getLogger()
     for existing in list(root_logger.handlers):
-        if getattr(existing, "_frontman_managed", False):
+        if isinstance(existing, _FrontmanStreamHandler):
             root_logger.removeHandler(existing)
 
-    handler: logging.StreamHandler[TextIO] = logging.StreamHandler(stream)
-    setattr(handler, "_frontman_managed", True)
+    handler = _FrontmanStreamHandler(stream)
     handler.setLevel(numeric_level)
     handler.setFormatter(formatter)
     handler.addFilter(SecretRedactingFilter())
