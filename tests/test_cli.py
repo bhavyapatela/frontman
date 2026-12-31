@@ -20,6 +20,32 @@ def test_cli_version() -> None:
 
 def test_cli_subcommands_registered() -> None:
     result = runner.invoke(app, ["--help"])
-    assert "doctor" in result.output
-    assert "init" in result.output
-    assert "approve" in result.output
+    for command in (
+        "init",
+        "list",
+        "inspect",
+        "submit",
+        "run",
+        "approve",
+        "reject",
+        "tasks",
+        "artifacts",
+        "status",
+        "logs",
+        "recover",
+        "config",
+        "doctor",
+    ):
+        assert command in result.output
+
+
+def test_cli_reject_requires_feedback() -> None:
+    result = runner.invoke(app, ["reject", "00000000-0000-0000-0000-000000000000"])
+    assert result.exit_code != 0
+    assert "--feedback" in result.output
+
+
+def test_cli_rejects_invalid_project_uuid_before_loading_configuration() -> None:
+    result = runner.invoke(app, ["tasks", "not-a-uuid"])
+    assert result.exit_code != 0
+    assert "valid UUID" in result.output
