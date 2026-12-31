@@ -1,72 +1,238 @@
+from datetime import UTC, datetime
+from typing import Any
 from uuid import uuid4
+
+from sqlalchemy.orm import Session, sessionmaker
 
 from frontman.agents.architect import ArchitectAgent
 from frontman.agents.contracts import AgentContext, ArchitectInput, PlannerInput
 from frontman.agents.planner import PlannerAgent
 from frontman.agents.task_planner import TaskPlannerAgent, TaskPlannerInput
-from frontman.orchestrator.state import WorkflowStage, WorkflowState
+from frontman.db.repositories import (
+    ExecutionLogRepository,
+    ProjectRepository,
+    TaskRepository,
+    WorkflowCheckpointRepository,
+    WorkflowRunRepository,
+)
+from frontman.db.session import session_scope
+from frontman.orchestrator.approvals import ApprovalManager
+from frontman.orchestrator.artifacts import ArtifactService
+from frontman.orchestrator.graph import (
+    PAUSABLE_GATES,
+    TERMINAL_STAGES,
+    FrontmanStateGraph,
+)
+from frontman.orchestrator.state import (
+    WorkflowStage,
+    WorkflowState,
+    compute_checkpoint_checksum,
+)
+from frontman.security.audit import SecurityAuditService
 
 
 class FrontmanWorkflow:
+    """High-level workflow coordinator backed by ``FrontmanStateGraph`` and repositories."""
+
     def __init__(
         self,
         planner: PlannerAgent,
         architect: ArchitectAgent,
         task_planner: TaskPlannerAgent,
+        *,
+        session_factory: sessionmaker[Session] | None = None,
+        artifact_service: ArtifactService | None = None,
+        approval_manager: ApprovalManager | None = None,
+        audit_service: SecurityAuditService | None = None,
+        graph: FrontmanStateGraph | None = None,
+        run_repo: WorkflowRunRepository | None = None,
+        checkpoint_repo: WorkflowCheckpointRepository | None = None,
+        task_repo: TaskRepository | None = None,
+        project_repo: ProjectRepository | None = None,
+        log_repo: ExecutionLogRepository | None = None,
+        scheduler: Any | None = None,
+        integrator: Any | None = None,
+        delivery_coordinator: Any | None = None,
+        security_reviewer: Any | None = None,
     ) -> None:
         self._planner = planner
         self._architect = architect
         self._task_planner = task_planner
+        self._session_factory = session_factory
+        self._artifact_service = artifact_service or ArtifactService()
+        self._audit_service = audit_service
+        self._log_repo = log_repo or ExecutionLogRepository()
+        self._approval_manager = approval_manager or ApprovalManager(
+            audit_service=audit_service,
+            log_repo=self._log_repo,
+        )
+        self._run_repo = run_repo or WorkflowRunRepository()
+        self._checkpoint_repo = checkpoint_repo or WorkflowCheckpointRepository()
+        self._task_repo = task_repo or TaskRepository()
+        self._project_repo = project_repo or ProjectRepository()
+        self._scheduler = scheduler
+        self._integrator = integrator
+        self._delivery_coordinator = delivery_coordinator
+        self._security_reviewer = security_reviewer
+        self.checkpoints: list[dict[str, Any]] = []
+
+        self._graph = graph or FrontmanStateGraph()
+        self._graph.register_node(WorkflowStage.PLANNING, self._node_planning)
+        self._graph.register_node(WorkflowStage.TASK_PLANNING, self._node_task_planning)
+        self._graph.set_checkpoint_hook(self._record_checkpoint)
+
+    @property
+    def graph(self) -> FrontmanStateGraph:
+        return self._graph
+
+    def _ensure_run_record(self, state: WorkflowState) -> WorkflowState:
+        if self._session_factory is None or state.run_id is not None:
+            return state
+        with session_scope(self._session_factory) as session:
+            run = self._run_repo.create(
+                session,
+                project_id=state.project_id,
+                raw_idea=state.raw_idea or "Software project",
+                current_stage=state.stage.value,
+                status="running",
+                pending_gate_id=state.pending_gate_id,
+            )
+            state.run_id = run.id
+        return state
+
+    def _sync_run_status(self, session: Session, state: WorkflowState) -> None:
+        if state.run_id is not None:
+            if state.stage in PAUSABLE_GATES:
+                run_status = "waiting_approval"
+            elif state.stage == WorkflowStage.DELIVERED:
+                run_status = "completed"
+            elif state.stage == WorkflowStage.FAILED:
+                run_status = "failed"
+            elif state.stage == WorkflowStage.BLOCKED:
+                run_status = "blocked"
+            else:
+                run_status = "running"
+
+            completed_at = datetime.now(UTC) if state.stage in TERMINAL_STAGES else None
+            self._run_repo.update_state(
+                session,
+                state.run_id,
+                current_stage=state.stage.value,
+                status=run_status,
+                pending_gate_id=state.pending_gate_id,
+                clear_pending_gate=state.pending_gate_id is None,
+                last_error=state.last_error,
+                clear_last_error=state.last_error is None,
+                completed_at=completed_at,
+            )
+        if self._project_repo.get(session, state.project_id) is not None:
+            self._project_repo.update_stage(session, state.project_id, state.stage.value)
+
+    def _persist_checkpoint(
+        self,
+        session: Session | None,
+        state: WorkflowState,
+        *,
+        step_index: int | None = None,
+    ) -> dict[str, Any]:
+        payload = state.to_checkpoint_payload()
+        checksum = compute_checkpoint_checksum(payload)
+        entry = {
+            "step_index": step_index if step_index is not None else len(self.checkpoints),
+            "stage": state.stage.value,
+            "state_payload": payload,
+            "checksum": checksum,
+        }
+        self.checkpoints.append(entry)
+        if session is not None and state.run_id is not None:
+            db_step = self._checkpoint_repo.get_next_step_index(session, state.run_id)
+            self._checkpoint_repo.create(
+                session,
+                run_id=state.run_id,
+                project_id=state.project_id,
+                step_index=db_step,
+                stage=state.stage.value,
+                state_payload=payload,
+                checksum=checksum,
+            )
+            entry["step_index"] = db_step
+        return entry
+
+    def _record_checkpoint(
+        self,
+        step_index: int,
+        _executed_stage: WorkflowStage,
+        state: WorkflowState,
+    ) -> None:
+        if self._session_factory is not None:
+            with session_scope(self._session_factory) as session:
+                self._persist_checkpoint(session, state, step_index=step_index)
+            return
+        self._persist_checkpoint(None, state, step_index=step_index)
+
+    async def _node_planning(self, state: WorkflowState) -> WorkflowState:
+        ctx = AgentContext(project_id=state.project_id)
+        await self._planner.run(
+            PlannerInput(
+                context=ctx,
+                instructions="Produce structured requirements.",
+                raw_idea=state.raw_idea or "Software project",
+                feedback=state.feedback,
+            )
+        )
+        state.stage = WorkflowStage.GATE_SPEC_ARCH
+        state.pending_gate_id = uuid4()
+        return state
+
+    async def _node_task_planning(self, state: WorkflowState) -> WorkflowState:
+        ctx = AgentContext(project_id=state.project_id)
+        await self._architect.run(
+            ArchitectInput(
+                context=ctx,
+                instructions="Produce technical architecture.",
+                feedback=state.feedback,
+            )
+        )
+        await self._task_planner.run(
+            TaskPlannerInput(
+                context=ctx,
+                instructions="Decompose into dependency-aware tasks.",
+                feedback=state.feedback,
+            )
+        )
+        state.stage = WorkflowStage.GATE_TASK_PLAN
+        state.pending_gate_id = uuid4()
+        return state
 
     async def step(self, state: WorkflowState, *, raw_idea: str = "") -> WorkflowState:
-        ctx = AgentContext(project_id=state.project_id)
+        working = state.model_copy(deep=True)
+        if raw_idea:
+            working.raw_idea = raw_idea
 
-        if state.stage == WorkflowStage.INIT:
-            state.stage = WorkflowStage.PLANNING
+        if working.stage in TERMINAL_STAGES:
+            return working
+        if working.stage in PAUSABLE_GATES and working.pending_gate_id is not None:
+            return working
+        if working.stage not in {
+            WorkflowStage.INIT,
+            WorkflowStage.PLANNING,
+            WorkflowStage.TASK_PLANNING,
+        }:
+            return working
 
-        if state.stage == WorkflowStage.PLANNING:
-            await self._planner.run(
-                PlannerInput(
-                    context=ctx,
-                    instructions="Produce structured requirements.",
-                    raw_idea=raw_idea or "Software project",
-                    feedback=state.feedback,
-                )
-            )
-            state.stage = WorkflowStage.GATE_SPEC_ARCH
-            state.pending_gate_id = uuid4()
-            return state
-
-        if state.stage == WorkflowStage.TASK_PLANNING:
-            await self._architect.run(
-                ArchitectInput(
-                    context=ctx,
-                    instructions="Produce technical architecture.",
-                    feedback=state.feedback,
-                )
-            )
-            await self._task_planner.run(
-                TaskPlannerInput(
-                    context=ctx,
-                    instructions="Decompose into dependency-aware tasks.",
-                    feedback=state.feedback,
-                )
-            )
-            state.stage = WorkflowStage.GATE_TASK_PLAN
-            state.pending_gate_id = uuid4()
-            return state
-
-        return state
+        working = self._ensure_run_record(working)
+        return await self._graph.run(working)
 
     def apply_gate_decision(
         self, state: WorkflowState, *, approved: bool, feedback: str | None = None
     ) -> WorkflowState:
-        state.pending_gate_id = None
-        state.feedback = feedback
-        if state.stage == WorkflowStage.GATE_SPEC_ARCH:
-            state.stage = WorkflowStage.TASK_PLANNING if approved else WorkflowStage.PLANNING
-        elif state.stage == WorkflowStage.GATE_TASK_PLAN:
-            state.stage = WorkflowStage.DISPATCH if approved else WorkflowStage.TASK_PLANNING
-        elif state.stage == WorkflowStage.GATE_DELIVERY:
-            state.stage = WorkflowStage.DELIVERED if approved else WorkflowStage.DISPATCH
-        return state
+        working = state.model_copy(deep=True)
+        working.pending_gate_id = None
+        working.feedback = feedback
+        if working.stage == WorkflowStage.GATE_SPEC_ARCH:
+            working.stage = WorkflowStage.TASK_PLANNING if approved else WorkflowStage.PLANNING
+        elif working.stage == WorkflowStage.GATE_TASK_PLAN:
+            working.stage = WorkflowStage.DISPATCH if approved else WorkflowStage.TASK_PLANNING
+        elif working.stage == WorkflowStage.GATE_DELIVERY:
+            working.stage = WorkflowStage.DELIVERED if approved else WorkflowStage.DISPATCH
+        return working
