@@ -1,6 +1,7 @@
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Generic, TypeVar
+from uuid import UUID
 
 from pydantic import BaseModel, ValidationError
 
@@ -12,7 +13,7 @@ from frontman.agents.contracts import (
     AgentRole,
     ErrorCategory,
 )
-from frontman.llm.budget import TokenBudgetExceeded
+from frontman.llm.budget import BudgetedLLMClient, TokenBudgetExceeded
 from frontman.llm.contracts import LLMMessage, LLMRequest, LLMResponse
 from frontman.llm.errors import (
     LLMInvalidResponseError,
@@ -34,11 +35,31 @@ class StructuredCallOutcome(Generic[_TModel]):
     error: AgentError | None = None
 
 
+class _ProjectScopedProvider:
+    def __init__(
+        self,
+        client: BudgetedLLMClient,
+        *,
+        project_id: UUID,
+        task_id: UUID | None,
+    ) -> None:
+        self._client = client
+        self._project_id = project_id
+        self._task_id = task_id
+
+    async def complete(self, request: LLMRequest) -> LLMResponse:
+        return await self._client.complete(
+            request,
+            project_id=self._project_id,
+            task_id=self._task_id,
+        )
+
+
 class BaseAgent:
     def __init__(
         self,
         role: AgentRole,
-        llm: LLMProvider | None = None,
+        llm: LLMProvider | BudgetedLLMClient | None = None,
         *,
         max_repairs: int = 1,
         context_manager: ContextManager | None = None,
@@ -126,9 +147,14 @@ class BaseAgent:
         )
 
     def _resolve_provider(self, context: AgentContext) -> LLMProvider:
-        _ = context
         if self._llm is None:
             raise RuntimeError(f"{self.__class__.__name__} was initialized without an LLMProvider.")
+        if isinstance(self._llm, BudgetedLLMClient):
+            return _ProjectScopedProvider(
+                self._llm,
+                project_id=context.project_id,
+                task_id=context.task_id,
+            )
         return self._llm
 
     async def invoke_structured(
