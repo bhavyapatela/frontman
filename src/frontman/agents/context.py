@@ -135,3 +135,39 @@ class ContextManager:
             blocked_files=blocked_files,
             provenance=provenance,
         )
+
+    def format_context_for_prompt(
+        self,
+        context: AgentContext,
+        *,
+        max_chars: int | None = None,
+    ) -> str:
+        budget = max_chars if max_chars is not None else self._max_context_chars
+        if budget <= 0:
+            raise ValueError("max_chars must be a positive integer.")
+
+        sections: list[str] = []
+        if context.artifact_refs:
+            artifact_lines = [
+                f"- {ref.artifact_type.value} v{ref.version} ({ref.checksum})"
+                + (f": {ref.summary}" if ref.summary else "")
+                for ref in context.artifact_refs
+            ]
+            sections.append("Artifacts:\n" + "\n".join(artifact_lines))
+
+        safe_scoped = [p for p in context.scoped_files if not self.is_blocked_path(p)]
+        if safe_scoped:
+            sections.append("Scoped Files:\n" + "\n".join(f"- {path}" for path in safe_scoped))
+
+        snippet_blocks: list[str] = []
+        for path, snippet in context.file_snippets.items():
+            if self.is_blocked_path(path):
+                continue
+            snippet_blocks.append(f"--- {path} ---\n{snippet}")
+        if snippet_blocks:
+            sections.append("File Snippets:\n" + "\n".join(snippet_blocks))
+
+        if not sections:
+            return ""
+        combined = "\n\n".join(sections)
+        return self._truncate(combined, budget)
