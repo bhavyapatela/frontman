@@ -1,31 +1,44 @@
-# FRONTMAN — Persistent Mission Roadmap & Commit Ledger
+# FRONTMAN — Persistent Mission Roadmap & Verification Tracker
 
 ## Overall Objective
-Build FRONTMAN into a functional, local-first AI software engineering factory progressing from Idea -> Requirements -> Spec -> Architecture -> Task Plan -> Isolated Implementation -> Independent Verification -> Serialized Integration -> Final Delivery, with >= 220 meaningful local conventional commits on `main`.
+Build **FRONTMAN**, a local-first, CLI-first autonomous AI software engineering factory progressing end-to-end from:
+`Idea -> Requirements -> Spec -> Architecture -> Task Plan -> Isolated Implementation -> Independent Verification -> Security Review -> Serialized Integration -> Final Delivery`
+with `>= 220` genuine local conventional commits on `main`.
 
 ## Architecture Decisions (Frozen)
 - **Language / CLI:** Python 3.11+, Typer, Pydantic v2, pydantic-settings
-- **Database:** PostgreSQL 16, SQLAlchemy 2.0, Alembic, psycopg 3
-- **Orchestration:** LangGraph behind thin internal facade
-- **LLM:** `LLMProvider` protocol + `GroqAdapter` (`GROQ_API_KEY`)
-- **Isolation:** `WorkspaceManager` + Git worktrees (`frontman/task-<id>`) + `frontman/integration` + protected `main`
+- **Database:** PostgreSQL 16, SQLAlchemy 2.0, Alembic, psycopg 3 (never SQLite; strict `TEST_DATABASE_URL` isolation)
+- **Orchestration:** LangGraph behind thin internal facade (`FrontmanStateGraph`) with external `WorkflowCheckpoint` persistence
+- **LLM:** `LLMProvider` protocol + `GroqAdapter` (`GROQ_API_KEY`) + `DeterministicMockProvider` for offline/unit runs
+- **Isolation:** `WorkspaceManager` + `SafetyPolicy` + `CommandRunner` + Git worktrees (`frontman/task-<id>`) + `frontman/integration` + protected `main` + optional `DockerIsolationRunner`
 
-## Phase Status
-- [x] **Phase 3.1:** Repository init, `.gitignore`, `.env.example`, `pyproject.toml`, `docker-compose.yml`, `core/config.py`, `cli/app.py`
-- [x] **Phase 3.2:** PostgreSQL schema, SQLAlchemy 2.0 models, repositories, Alembic `0001_initial_schema`, `TEST_DATABASE_URL` isolation
-- [x] **Phase 3.3:** `LLMProvider` protocol, `GroqAdapter`, normalized errors, retries, usage extraction
-- [x] **Phase 3.4:** Typed agent contracts (`Planner`, `Architect`, `Implementer`, `Verifier`)
-- [x] **Phase 3.5.1:** Secure `WorkspaceManager`
-- [x] **Phase 3.5.2:** `GitWorktreeManager`, `CommandRunner`, `SafetyPolicy`
-- [x] **Phase 3.6:** `VerificationRunner` (independent tests, lint, typecheck, evidence)
-- [x] **Phase 3.7:** Token-budget reservation & circuit breaker
-- [x] **Phase 3.8:** Agent implementations (`Planner`, `Architect`, `Implementer`, `Verifier`)
-- [ ] **Phase 3.9:** LangGraph orchestration, `FOR UPDATE SKIP LOCKED` claiming, approval gates, serialized integration, crash recovery (Next)
-- [ ] **Phase 3.10:** Full CLI product experience (`init`, `list`, `inspect`, `run`, `approve`, `status`, `logs`, `recover`)
-- [ ] **Phase 3.11:** End-to-end tests, documentation, examples
+## 5-State Verification Taxonomy
+Every deliverable, phase, and commit uses this exact taxonomy:
 
-## Verification Backlog
-- Local `.venv` execution of `pytest`, `ruff`, `mypy`, and `alembic upgrade head` against `frontman-postgres` (agent sandbox lacks host Python/Docker pipe access).
+| State | Meaning | Promotion Criteria |
+| :--- | :--- | :--- |
+| `IMPLEMENTED` | Code and associated tests are written | Implementation + unit/integration test files exist in repository |
+| `STATIC_VERIFIED` | Static checks and inspection passed | `.venv\Scripts\ruff.exe check .` and `.venv\Scripts\ruff.exe format --check .` exit `0`, plus AST/syntax/import/type-annotation review |
+| `RUNTIME_VERIFIED` | Runtime tests actually executed & passed | Executed `pytest`, `mypy`, `alembic upgrade head`, or CLI runs with captured passing output (never claimed without execution) |
+| `INTEGRATION_VERIFIED` | Integrated workflow passed independent checks | Requires prior `RUNTIME_VERIFIED` execution evidence: merged on `frontman/integration` / `main` with executed independent verification passing |
+| `BLOCKED` | Genuine dependency or failure blocks progress | Explicit blocker documented with root cause |
 
-## Latest Commit
-- Reconciled via `git rev-list --count HEAD` and `git log --oneline -n 1`.
+## Phase Status (Wave 0 & Phases A–M)
+
+- [x] **Wave 0 — Baseline Cleanup & Ledger Bootstrap** (`STATIC_VERIFIED`): Resolved all 15 baseline Ruff errors (`F821`, invalid walrus syntax, `I001`, 12 `E501` violations), formatted all 56 Python files, and bootstrapped mission/backlog/ledger artifacts.
+- [ ] **Phase A — Foundation, Configuration, Logging, Errors & PostgreSQL Persistence** (`IMPLEMENTED` baseline subset / pending Wave 1 expansion): Core errors, redacting structured JSON logging, config extensions, 5 extended DB models, repositories, and Alembic migration `0002_extended_factory_schema`.
+- [ ] **Phase B — LLM Infrastructure** (`IMPLEMENTED` baseline subset / pending Wave 1 expansion): `CostEstimator`, `CircuitBreaker`, `structured.complete_with_repair`, `DeterministicMockProvider`, `SQLTokenBudgetStore`, and `GroqAdapter` integration.
+- [ ] **Phase C — Agent System** (`IMPLEMENTED` baseline subset / pending Wave 2 expansion): `ContextManager`, `BaseAgent`, extended agent contracts, DAG cycle validation in `TaskPlannerAgent`, workspace-aware `ImplementerAgent`, `VerifierAgent`, `SecurityReviewerAgent`, and `DeliveryCoordinatorAgent`.
+- [ ] **Phase D — Workspace & Execution Isolation** (`IMPLEMENTED` baseline subset / pending Wave 1 expansion): `WorkspaceManager` path/symlink/secret/binary hardening, `SafetyPolicy` metacharacter/shell/network hardening, `CommandRunner` process-tree timeout cleanup, `GitWorktreeManager` cleanup/commit helpers, and `DockerIsolationRunner`.
+- [ ] **Phase E — LangGraph Orchestration Facade & State** (`IMPLEMENTED` baseline subset / pending Wave 2 expansion): `langgraph` dependency, `FrontmanStateGraph` facade with shared transition table, extended `WorkflowState`, and external `WorkflowCheckpoint` persistence.
+- [ ] **Phase F — Versioned Artifacts & Integrity** (`PENDING` / Wave 2): `ArtifactService` with SHA-256 checksums, monotonic versioning, and approval tracking.
+- [ ] **Phase G — Human Approval Gates & Routing** (`IMPLEMENTED` baseline subset / pending Wave 2 expansion): `ApprovalManager` extensions, `GATE_HIGH_RISK` resume without loop, and bounded rejection iteration loops.
+- [ ] **Phase H — Parallel Task Claiming & Scheduler** (`IMPLEMENTED` baseline subset / pending Wave 3 expansion): `claim_next_tasks` extensions, `TaskScheduler` concurrency pool, upstream failure propagation, deadlock fail-closed handling, and serialized `IntegrationCoordinator`.
+- [ ] **Phase I — Independent Verification & Crash Recovery** (`IMPLEMENTED` baseline subset / pending Wave 3 expansion): `VerificationRunner` format check & structured evidence payload, `RecoveryManager.recover_project`, and `FactoryOrchestrator`.
+- [ ] **Phase J — Security Audit Service & Policy Escalation** (`PENDING` / Wave 1): `SecurityAuditService` persisting `SecurityAuditLog` and evaluating `GATE_HIGH_RISK` / `BLOCKED` escalation.
+- [ ] **Phase K — End-to-End Factory Coordinator** (`PENDING` / Wave 3): `FactoryOrchestrator` coordinating idea submission, gate execution, recovery, and final delivery.
+- [ ] **Phase L — Complete Typer CLI & Rendering** (`IMPLEMENTED` baseline subset / pending Wave 3 expansion): 14 Typer CLI subcommands and structured rendering helpers.
+- [ ] **Phase M — Documentation & Deterministic Example Mission** (`IMPLEMENTED` baseline `README.md` / pending Wave 3 expansion): `README.md`, `docs/{architecture,cli-reference,developer-guide}.md`, and `examples/todo_api_mission/`.
+
+## Verification Backlog Summary
+Runtime execution (`pytest`, `mypy`, `alembic upgrade head`, Docker PostgreSQL tests) is unavailable in this sandbox (`docs/development/VERIFICATION_BACKLOG.md`). Current repository baseline verification state: `STATIC_VERIFIED` (`ruff check .` = 0, `ruff format --check .` = 0 across 56 files).
