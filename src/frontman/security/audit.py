@@ -225,3 +225,27 @@ class SecurityAuditService:
             if (project_id is None or event.project_id == project_id)
             and order[event.severity] >= threshold
         ]
+
+    def requires_high_risk_gate(self, events: Sequence[SecurityAuditEvent] | None = None) -> bool:
+        target = events if events is not None else self._events
+        return requires_high_risk_gate(target)
+
+    def should_block_workflow(self, events: Sequence[SecurityAuditEvent] | None = None) -> bool:
+        target = events if events is not None else self._events
+        return should_block_workflow(target)
+
+
+def requires_high_risk_gate(events: Sequence[SecurityAuditEvent]) -> bool:
+    for event in events:
+        if event.severity in {AuditSeverity.HIGH, AuditSeverity.CRITICAL}:
+            return True
+        if event.decision.lower() in {"require_approval", "block"}:
+            return True
+    return False
+
+
+def should_block_workflow(events: Sequence[SecurityAuditEvent]) -> bool:
+    return any(
+        event.severity == AuditSeverity.CRITICAL and event.decision.lower() in {"deny", "block"}
+        for event in events
+    )
