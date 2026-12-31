@@ -1,5 +1,4 @@
 from datetime import datetime
-from decimal import Decimal
 from enum import StrEnum
 from typing import Any, Literal
 from uuid import UUID, uuid4
@@ -108,6 +107,7 @@ class AgentOutput(BaseModel):
 class PlannerInput(AgentInput):
     raw_idea: str = Field(min_length=1)
     feedback: str | None = None
+    require_clarification: bool = False
 
 
 class PlannerOutput(AgentOutput):
@@ -116,6 +116,7 @@ class PlannerOutput(AgentOutput):
     missing_information: list[str] = Field(default_factory=list)
     assumptions: list[str] = Field(default_factory=list)
     risks: list[str] = Field(default_factory=list)
+    spec_summary: str = ""
 
 
 class ArchitectInput(AgentInput):
@@ -131,6 +132,28 @@ class ArchitectOutput(AgentOutput):
     architectural_risks: list[str] = Field(default_factory=list)
 
 
+class TaskDraft(BaseModel):
+    key: str = Field(min_length=1)
+    title: str = Field(min_length=1)
+    description: str = Field(min_length=1)
+    acceptance_criteria: str = Field(min_length=1)
+    depends_on: list[str] = Field(default_factory=list)
+
+
+class TaskPlannerInput(AgentInput):
+    feedback: str | None = None
+
+
+class TaskPlannerOutput(AgentOutput):
+    tasks: list[TaskDraft] = Field(default_factory=list)
+
+
+class FileEdit(BaseModel):
+    path: str = Field(min_length=1)
+    content: str = ""
+    action: Literal["create", "update", "delete"]
+
+
 class ImplementerInput(AgentInput):
     task_id: UUID
     worktree_path: str = Field(min_length=1)
@@ -141,6 +164,8 @@ class ImplementerOutput(AgentOutput):
     changed_files: list[str] = Field(default_factory=list)
     summary: str = ""
     blockers: list[str] = Field(default_factory=list)
+    applied_edits: list[FileEdit] = Field(default_factory=list)
+    commit_sha: str | None = None
 
 
 class VerificationFinding(BaseModel):
@@ -172,3 +197,13 @@ class VerifierOutput(AgentOutput):
             if self.failed_checks:
                 raise ValueError("PASS decision cannot have failed_checks.")
         return self
+
+
+class SecurityReviewInput(AgentInput):
+    worktree_path: str = Field(min_length=1)
+    changed_files: list[str] = Field(default_factory=list)
+
+
+class SecurityReviewOutput(AgentOutput):
+    decision: VerificationDecision
+    findings: list[VerificationFinding] = Field(default_factory=list)
