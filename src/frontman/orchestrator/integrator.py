@@ -5,6 +5,7 @@ import uuid
 from pathlib import Path
 
 from pydantic import BaseModel
+from sqlalchemy.orm import Session
 
 from frontman.agents.contracts import (
     AgentContext,
@@ -13,6 +14,8 @@ from frontman.agents.contracts import (
     VerificationDecision,
 )
 from frontman.agents.security_reviewer import SecurityReviewerAgent
+from frontman.db.repositories import ApprovalGateRepository
+from frontman.orchestrator.approvals import ApprovalError, ApprovalManager, GateType
 from frontman.verification.runner import VerificationRunner
 from frontman.workspace.worktree import GitWorktreeManager
 
@@ -33,10 +36,12 @@ class IntegrationCoordinator:
         worktree_mgr: GitWorktreeManager | None = None,
         verifier: VerificationRunner | None = None,
         security_reviewer: SecurityReviewerAgent | None = None,
+        approval_manager: ApprovalManager | None = None,
     ) -> None:
         self._worktree_mgr = worktree_mgr or GitWorktreeManager()
         self._verifier = verifier or VerificationRunner()
         self._security_reviewer = security_reviewer
+        self._approval_manager = approval_manager
         self._thread_lock = threading.Lock()
         self._async_lock = asyncio.Lock()
 
@@ -262,6 +267,18 @@ class IntegrationCoordinator:
                 )
             return result
 
+    def cleanup_merged_worktrees(
+        self,
+        repo_root: Path,
+        *,
+        target_branch: str = "frontman/integration",
+    ) -> list[str]:
+        with self._thread_lock:
+            return self._worktree_mgr.cleanup_merged_worktrees(
+                repo_root,
+                target_branch=target_branch,
+            )
+
     def deliver_to_main(
         self,
         repo_root: Path,
@@ -269,13 +286,38 @@ class IntegrationCoordinator:
         main_branch: str = "main",
         integration_branch: str = "frontman/integration",
         delivery_approved: bool = False,
+        session: Session | None = None,
+        gate_id: uuid.UUID | None = None,
+        project_id: uuid.UUID | None = None,
     ) -> IntegrationResult:
         with self._thread_lock:
-            if not delivery_approved:
+            if not delivery_approved and gate_id is None:
                 return IntegrationResult(
                     merged=False,
                     message="Final delivery approval is required before merging to main.",
                 )
+
+            if gate_id is not None:
+                manager = self._approval_manager or ApprovalManager()
+                try:
+                    manager.require_approved_gate(
+                        session,
+                        gate_id,
+                        expected_gate_type=GateType.FINAL_DELIVERY,
+                    )
+                except ApprovalError as exc:
+                    return IntegrationResult(merged=False, message=str(exc))
+            elif session is not None and project_id is not None:
+                gates = ApprovalGateRepository().list_for_project(session, project_id)
+                has_approved = any(
+                    g.gate_type == GateType.FINAL_DELIVERY.value and g.status == "approved"
+                    for g in gates
+                )
+                if not has_approved:
+                    return IntegrationResult(
+                        merged=False,
+                        message="No approved final_delivery gate found for project.",
+                    )
 
             checkout_proc = self._run_git(repo_root, ["checkout", main_branch])
             if checkout_proc.returncode != 0:
