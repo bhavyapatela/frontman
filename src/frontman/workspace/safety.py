@@ -23,16 +23,41 @@ _DENIED_GIT_SUBCOMMANDS = frozenset({"push", "reset", "clean", "rebase"})
 _ALLOWED_BINARIES = frozenset({"pytest", "ruff", "mypy", "python", "python3"})
 _APPROVAL_BINARIES = frozenset({"alembic", "pip", "pip3", "uv", "npm", "pnpm", "curl", "wget"})
 _DENIED_BINARIES = frozenset({"rm", "rmdir", "del", "erase", "format", "shutdown", "reboot"})
+_SHELL_INTERPRETERS = frozenset(
+    {"sh", "bash", "cmd", "powershell", "pwsh", "zsh", "fish", "ksh", "dash"}
+)
+_SHELL_METACHARACTERS: tuple[str, ...] = (
+    ";",
+    "&&",
+    "||",
+    "|",
+    "`",
+    "$(",
+    ">",
+    "<",
+    "\n",
+    "\r",
+    "\x00",
+)
 
 
 class SafetyPolicy:
     def evaluate_command(self, command: list[str]) -> SafetyEvaluation:
-        if not command:
+        if not command or not command[0].strip():
             return SafetyEvaluation(
                 decision=PolicyDecision.DENY,
                 reason="Empty command is not permitted.",
                 category="invalid",
             )
+
+        for arg in command:
+            for meta in _SHELL_METACHARACTERS:
+                if meta in arg:
+                    return SafetyEvaluation(
+                        decision=PolicyDecision.DENY,
+                        reason=f"Shell metacharacter '{meta}' is not permitted in arguments.",
+                        category="shell_injection",
+                    )
 
         joined = " ".join(command).lower()
         if ".env" in joined:
@@ -45,6 +70,13 @@ class SafetyPolicy:
         binary = command[0].lower().rsplit("/", 1)[-1].rsplit("\\", 1)[-1]
         if binary.endswith(".exe"):
             binary = binary[:-4]
+
+        if binary in _SHELL_INTERPRETERS:
+            return SafetyEvaluation(
+                decision=PolicyDecision.DENY,
+                reason=f"Shell interpreter '{binary}' is blocked.",
+                category="shell_interpreter",
+            )
 
         if binary in _DENIED_BINARIES:
             return SafetyEvaluation(
