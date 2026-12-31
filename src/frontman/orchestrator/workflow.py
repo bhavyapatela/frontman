@@ -2,6 +2,7 @@ from uuid import uuid4
 
 from frontman.agents.architect import ArchitectAgent
 from frontman.agents.contracts import AgentContext, ArchitectInput, PlannerInput
+from frontman.agents.planner import PlannerAgent
 from frontman.agents.task_planner import TaskPlannerAgent, TaskPlannerInput
 from frontman.orchestrator.state import WorkflowStage, WorkflowState
 
