@@ -5,6 +5,7 @@ from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
+from sqlalchemy.dialects import postgresql
 from sqlalchemy.orm import Session, sessionmaker
 
 from frontman.agents.contracts import FileEdit
@@ -54,15 +55,17 @@ class _ClaimingSessionHarness:
             self.logs.append(obj)
 
     def _scalars(self, stmt: object) -> list[Task]:
-        stmt_text = str(stmt)
-        if "FOR UPDATE SKIP LOCKED" in stmt_text:
+        lock_options = getattr(stmt, "_for_update_arg", None)
+        if lock_options is not None and lock_options.skip_locked:
             ready: list[Task] = []
             for task in self.tasks.values():
                 if task.status != "pending":
                     continue
                 if all(dep.status == "completed" for dep in task.dependencies):
                     ready.append(task)
-            return ready[:1] if "LIMIT" in stmt_text and "limit=1" in stmt_text else ready
+            limit_clause = getattr(stmt, "_limit_clause", None)
+            limit = getattr(limit_clause, "value", None)
+            return ready[:limit] if isinstance(limit, int) else ready
         return list(self.tasks.values())
 
     def _execute(self, _stmt: object) -> object:
@@ -107,7 +110,8 @@ def test_claim_next_tasks_uses_skip_locked_and_respects_dependencies() -> None:
 
     # Verify compiled SQL includes FOR UPDATE SKIP LOCKED
     executed_stmt = harness.session.scalars.call_args[0][0]
-    assert "FOR UPDATE SKIP LOCKED" in str(executed_stmt)
+    compiled_stmt = executed_stmt.compile(dialect=postgresql.dialect())
+    assert "FOR UPDATE SKIP LOCKED" in str(compiled_stmt)
 
     # Complete t1 -> t2 becomes claimable
     transition_task_status(harness.session, t1.id, expected_from="claimed", to_status="in_progress")
@@ -382,7 +386,7 @@ async def test_scheduler_parallel_execution_and_serialized_integration(tmp_path:
     )
 
     outcome = await scheduler.run_project_tasks(project_id=project_id, repo_root=repo)
-    assert outcome.all_completed is True
+    assert outcome.all_completed is True, [(entry.action, entry.details) for entry in harness.logs]
     assert set(outcome.completed_task_ids) == {t1.id, t2.id, t3.id}
     assert t1.branch_name == f"frontman/task-{t1.id}"
     integ_wt = (repo / ".worktrees" / "_integration").resolve()
@@ -397,8 +401,14 @@ async def test_scheduler_escalates_security_findings_and_approval_required(tmp_p
     repo.mkdir()
     _init_git_repo(repo)
     (repo / "tests").mkdir()
-    subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
-    subprocess.run(["git", "commit", "-m", "setup"], cwd=repo, check=True, capture_output=True)
+    (repo / "pyproject.toml").write_text("[tool.ruff]\n[tool.mypy]\n", encoding="utf-8")
+    subprocess.run(["git", "add", "pyproject.toml"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(
+        ["git", "commit", "-m", "add verification config"],
+        cwd=repo,
+        check=True,
+        capture_output=True,
+    )
 
     harness = _SchedulerHarness()
     project_id = uuid.uuid4()
@@ -424,7 +434,6 @@ async def test_scheduler_escalates_security_findings_and_approval_required(tmp_p
     audit = SecurityAuditService()
     approvals = ApprovalManager(audit_service=audit, log_repo=harness.log_repo)
     verification_runner = VerificationRunner(command_runner=_PassCommandRunner())  # type: ignore[arg-type]
-
     scheduler = TaskScheduler(
         session_factory=harness.session_factory(),
         implementer=ImplementerAgent(
@@ -472,8 +481,6 @@ async def test_scheduler_retries_and_propagates_upstream_failure(tmp_path: Path)
     repo.mkdir()
     _init_git_repo(repo)
     (repo / "tests").mkdir()
-    subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
-    subprocess.run(["git", "commit", "-m", "setup"], cwd=repo, check=True, capture_output=True)
 
     harness = _SchedulerHarness()
     project_id = uuid.uuid4()
