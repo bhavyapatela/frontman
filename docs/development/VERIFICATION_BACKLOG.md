@@ -19,6 +19,12 @@ The focused tests were run with `--basetemp=.pytest-work`; generated temporary w
 
 The optional API source and CLI entry point pass Ruff and Python bytecode compilation. The API contract test uses `pytest.importorskip("fastapi")` and skipped in this environment. Installing `fastapi` and `uvicorn[standard]` into the existing site-packages target failed because `pypi.org` could not be resolved. Retry `python -m pip install -e ".[web]"` when package-index access is available, then run `pytest -v tests/test_api_contract.py` and exercise `frontman serve` against a disposable PostgreSQL database.
 
+## Control Center Frontend Check
+
+The Next.js App Router source and package manifest are present under `frontend/`. `npm install`, `npm run typecheck`, and `npm run build` were not run: the environment cannot resolve package registries, and the npm cache contains no Next.js or React packages. Run these checks after package access is restored. No generated `node_modules` or `.next` output was added.
+
+An `npm install --ignore-scripts --no-audit --no-fund` attempt produced no output for about 40 seconds and was interrupted. The package and TypeScript configuration files do parse as JSON, but no TypeScript compiler or frontend runtime check was available. The Control Center source must be typechecked and built after dependencies can be installed.
+
 ## Sandbox Execution Constraints
 In this agent execution environment:
 - **Executable:** `.venv\Scripts\ruff.exe` (lint + format check) and `git`.

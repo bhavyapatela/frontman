@@ -63,6 +63,8 @@ frontman serve --port 8000
 
 The service binds to `127.0.0.1` and its OpenAPI reference is available at `http://127.0.0.1:8000/docs`. Workflow mutations call `FactoryOrchestrator`; the API does not maintain a separate database. Live agent presence and event streaming are not available yet.
 
+The Next.js dashboard lives in [frontend/](frontend/README.md). Start it after the API with `cd frontend; npm install; npm run dev`.
+
 ## Testing
 
 Use a dedicated disposable PostgreSQL database for database tests. Set `TEST_DATABASE_URL` explicitly; never point migration downgrade tests at a development database.
