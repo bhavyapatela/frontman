@@ -4,7 +4,7 @@ from collections.abc import Awaitable, Callable
 from typing import Any
 
 import groq
-from pydantic import BaseModel, SecretStr, ValidationError
+from pydantic import BaseModel, SecretStr
 
 from frontman.llm.circuit_breaker import CircuitBreaker
 from frontman.llm.contracts import LLMRequest, LLMResponse
@@ -18,6 +18,7 @@ from frontman.llm.errors import (
     LLMServerError,
     LLMTimeoutError,
 )
+from frontman.llm.structured import validate_structured_output
 
 
 def _extract_retry_after(exc: groq.APIStatusError) -> float | None:
@@ -170,13 +171,11 @@ class GroqAdapter:
 
         parsed: BaseModel | None = None
         if request.response_schema is not None:
-            try:
-                parsed = request.response_schema.model_validate_json(content)
-            except ValidationError as exc:
-                raise LLMInvalidResponseError(
-                    "Groq response failed structured schema validation.",
-                    provider=self.provider_name,
-                ) from exc
+            parsed = validate_structured_output(
+                content,
+                request.response_schema,
+                provider=self.provider_name,
+            )
 
         usage = getattr(raw_response, "usage", None)
         if usage is not None:
