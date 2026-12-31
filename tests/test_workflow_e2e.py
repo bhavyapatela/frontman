@@ -6,11 +6,13 @@ from frontman.agents.architect import ArchitectAgent, _ArchitectPayload
 from frontman.agents.contracts import ArtifactType
 from frontman.agents.planner import PlannerAgent, _PlannerPayload
 from frontman.agents.task_planner import TaskDraft, TaskPlannerAgent, _TaskPlanPayload
+from frontman.db.repositories import ExecutionLogRepository
 from frontman.llm.contracts import LLMRequest, LLMResponse
 from frontman.llm.mock_provider import DeterministicMockProvider
 from frontman.orchestrator.artifacts import ArtifactService
 from frontman.orchestrator.state import WorkflowStage, WorkflowState
 from frontman.orchestrator.workflow import FrontmanWorkflow
+from tests.test_factory_e2e import _InMemoryStore
 
 
 class _RouterMockLLM:
@@ -157,3 +159,47 @@ async def test_workflow_e2e_with_deterministic_mock_and_artifact_versioning() ->
     assert state.stage == WorkflowStage.DELIVERED
     assert len(wf.checkpoints) > 0
     assert all(cp["checksum"].startswith("sha256:") for cp in wf.checkpoints)
+
+
+@pytest.mark.asyncio
+async def test_workflow_planning_needs_input_logs_clarification_and_pauses_at_gate() -> None:
+    provider = DeterministicMockProvider()
+    provider.enqueue_for_schema(
+        "_PlannerPayload",
+        _PlannerPayload(
+            functional_requirements=["Support login"],
+            non_functional_requirements=["HTTPS only"],
+            missing_information=["Which OAuth provider should be supported?"],
+            assumptions=[],
+            risks=[],
+            requires_input=True,
+        ),
+    )
+
+    store = _InMemoryStore()
+    log_repo = ExecutionLogRepository()
+    wf = FrontmanWorkflow(
+        planner=PlannerAgent(provider),
+        architect=ArchitectAgent(provider),
+        task_planner=TaskPlannerAgent(provider),
+        session_factory=store.session_factory(),
+        log_repo=log_repo,
+    )
+
+    project_id = uuid4()
+    state = WorkflowState(project_id=project_id)
+    updated = await wf.step(state, raw_idea="Build auth service")
+
+    assert updated.stage == WorkflowStage.GATE_SPEC_ARCH
+    assert updated.pending_gate_id is not None
+    assert ArtifactType.REQUIREMENTS.value in updated.artifact_ids
+    assert ArtifactType.SPEC.value in updated.artifact_ids
+    clarification_logs = [
+        lg
+        for lg in store.exec_logs
+        if lg.action == "clarification_requested" and lg.status == "needs_input"
+    ]
+    assert len(clarification_logs) == 1
+    assert clarification_logs[0].details == {
+        "missing_information": ["Which OAuth provider should be supported?"]
+    }

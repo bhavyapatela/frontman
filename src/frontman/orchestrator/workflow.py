@@ -261,6 +261,17 @@ class FrontmanWorkflow:
                     project_id=state.project_id,
                     gate_type=GateType.SPEC_ARCH,
                 )
+                if planner_output.status == AgentStatus.NEEDS_INPUT:
+                    self._log_repo.append(
+                        session,
+                        project_id=state.project_id,
+                        agent_role="planner",
+                        action="clarification_requested",
+                        status="needs_input",
+                        details={
+                            "missing_information": list(planner_output.missing_information),
+                        },
+                    )
                 state.artifact_ids[ArtifactType.REQUIREMENTS.value] = req_art.id
                 state.artifact_ids[ArtifactType.SPEC.value] = spec_art.id
                 state.pending_gate_id = gate.id
