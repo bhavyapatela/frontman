@@ -7,13 +7,18 @@ import pytest
 from pydantic import BaseModel, SecretStr
 
 from frontman.llm import (
+    CircuitBreaker,
+    CircuitBreakerOpenError,
+    CircuitState,
     GroqAdapter,
     LLMAuthError,
+    LLMInvalidRequestError,
     LLMInvalidResponseError,
     LLMMessage,
     LLMProvider,
     LLMRateLimitError,
     LLMRequest,
+    LLMServerError,
     LLMTimeoutError,
     MessageRole,
 )
@@ -220,3 +225,68 @@ async def test_structured_output_validates_and_rejects_invalid_json() -> None:
     with pytest.raises(LLMInvalidResponseError):
         await bad_adapter.complete(_base_request(response_schema=_SampleSchema))
     assert len(bad_completions.calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_structured_output_strips_markdown_code_fences_in_single_call() -> None:
+    fenced = 'Here is the result:\n```json\n{"answer": "ok", "score": 7}\n```'
+    client, completions = _make_client([_make_completion(fenced)])
+    adapter = GroqAdapter(api_key=SecretStr("secret-key"), client=client)
+
+    resp = await adapter.complete(_base_request(response_schema=_SampleSchema))
+    assert len(completions.calls) == 1
+    assert isinstance(resp.parsed, _SampleSchema)
+    assert resp.parsed.answer == "ok"
+    assert resp.parsed.score == 7
+
+
+@pytest.mark.asyncio
+async def test_groq_adapter_trips_circuit_breaker_and_fails_fast() -> None:
+    now = 100.0
+
+    def clock() -> float:
+        return now
+
+    breaker = CircuitBreaker(
+        failure_threshold=2,
+        recovery_timeout_seconds=15.0,
+        clock=clock,
+        provider_name="groq",
+    )
+    server_err = _make_status_error(groq.InternalServerError, 502)
+    client, completions = _make_client([server_err, server_err, _make_completion("unused")])
+    adapter = GroqAdapter(
+        api_key=SecretStr("secret-key"),
+        max_retries=0,
+        client=client,
+        circuit_breaker=breaker,
+    )
+
+    with pytest.raises(LLMServerError):
+        await adapter.complete(_base_request())
+    assert breaker.state == CircuitState.CLOSED
+
+    with pytest.raises(LLMServerError):
+        await adapter.complete(_base_request())
+    assert breaker.state == CircuitState.OPEN
+
+    with pytest.raises(CircuitBreakerOpenError):
+        await adapter.complete(_base_request())
+    assert len(completions.calls) == 2
+
+    now = 116.0
+    assert breaker.state == CircuitState.HALF_OPEN
+    recovered = await adapter.complete(_base_request())
+    assert recovered.content == "unused"
+    assert breaker.state == CircuitState.CLOSED
+
+
+@pytest.mark.asyncio
+async def test_groq_adapter_maps_bad_request_without_retry() -> None:
+    err = _make_status_error(groq.BadRequestError, 400)
+    client, completions = _make_client([err])
+    adapter = GroqAdapter(api_key=SecretStr("secret-key"), max_retries=2, client=client)
+
+    with pytest.raises(LLMInvalidRequestError):
+        await adapter.complete(_base_request())
+    assert len(completions.calls) == 1

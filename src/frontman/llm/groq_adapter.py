@@ -4,8 +4,9 @@ from collections.abc import Awaitable, Callable
 from typing import Any
 
 import groq
-from pydantic import BaseModel, SecretStr, ValidationError
+from pydantic import BaseModel, SecretStr
 
+from frontman.llm.circuit_breaker import CircuitBreaker
 from frontman.llm.contracts import LLMRequest, LLMResponse
 from frontman.llm.errors import (
     LLMAuthError,
@@ -17,6 +18,7 @@ from frontman.llm.errors import (
     LLMServerError,
     LLMTimeoutError,
 )
+from frontman.llm.structured import validate_structured_output
 
 
 def _extract_retry_after(exc: groq.APIStatusError) -> float | None:
@@ -45,11 +47,13 @@ class GroqAdapter:
         base_backoff_seconds: float = 0.5,
         client: Any | None = None,
         sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep,
+        circuit_breaker: CircuitBreaker | None = None,
     ) -> None:
         self._default_model = default_model
         self._max_retries = max_retries
         self._base_backoff_seconds = base_backoff_seconds
         self._sleep = sleep_fn
+        self._circuit_breaker = circuit_breaker
         self._client = client or groq.AsyncGroq(
             api_key=api_key.get_secret_value(),
             timeout=timeout_seconds,
@@ -67,6 +71,22 @@ class GroqAdapter:
         if request.response_schema is not None:
             payload["response_format"] = {"type": "json_object"}
 
+        if self._circuit_breaker is not None:
+            return await self._circuit_breaker.call(
+                self._complete_with_retries,
+                payload,
+                model=model,
+                request=request,
+            )
+        return await self._complete_with_retries(payload, model=model, request=request)
+
+    async def _complete_with_retries(
+        self,
+        payload: dict[str, Any],
+        *,
+        model: str,
+        request: LLMRequest,
+    ) -> LLMResponse:
         attempt = 0
         while True:
             try:
@@ -108,10 +128,26 @@ class GroqAdapter:
             return LLMInvalidRequestError(
                 "Invalid request sent to Groq API.", provider=self.provider_name
             )
-        if isinstance(exc, groq.APIStatusError) and exc.status_code >= 500:
-            return LLMServerError(
-                f"Groq server error (HTTP {exc.status_code}).", provider=self.provider_name
-            )
+        if isinstance(exc, groq.APIStatusError):
+            if exc.status_code in {401, 403}:
+                return LLMAuthError("Groq authentication failed.", provider=self.provider_name)
+            if exc.status_code == 408:
+                return LLMTimeoutError("Groq request timed out.", provider=self.provider_name)
+            if exc.status_code == 429:
+                return LLMRateLimitError(
+                    "Groq rate limit exceeded.",
+                    provider=self.provider_name,
+                    retry_after=_extract_retry_after(exc),
+                )
+            if exc.status_code in {400, 422}:
+                return LLMInvalidRequestError(
+                    f"Invalid request sent to Groq API (HTTP {exc.status_code}).",
+                    provider=self.provider_name,
+                )
+            if exc.status_code >= 500:
+                return LLMServerError(
+                    f"Groq server error (HTTP {exc.status_code}).", provider=self.provider_name
+                )
         return LLMProviderError(
             "Unexpected Groq provider error.", provider=self.provider_name, retryable=False
         )
@@ -135,13 +171,11 @@ class GroqAdapter:
 
         parsed: BaseModel | None = None
         if request.response_schema is not None:
-            try:
-                parsed = request.response_schema.model_validate_json(content)
-            except ValidationError as exc:
-                raise LLMInvalidResponseError(
-                    "Groq response failed structured schema validation.",
-                    provider=self.provider_name,
-                ) from exc
+            parsed = validate_structured_output(
+                content,
+                request.response_schema,
+                provider=self.provider_name,
+            )
 
         usage = getattr(raw_response, "usage", None)
         if usage is not None:
