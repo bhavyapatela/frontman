@@ -1,15 +1,15 @@
-from datetime import UTC, datetime
-
 from pydantic import BaseModel
 
+from frontman.agents.base import BaseAgent
+from frontman.agents.context import ContextManager
 from frontman.agents.contracts import (
-    AgentExecutionMetadata,
     AgentRole,
     AgentStatus,
     ArchitectInput,
     ArchitectOutput,
 )
-from frontman.llm.contracts import LLMMessage, LLMRequest, MessageRole
+from frontman.llm.budget import BudgetedLLMClient
+from frontman.llm.contracts import LLMMessage, MessageRole
 from frontman.llm.provider import LLMProvider
 
 
@@ -21,47 +21,58 @@ class _ArchitectPayload(BaseModel):
     architectural_risks: list[str]
 
 
-class ArchitectAgent:
-    def __init__(self, llm: LLMProvider) -> None:
-        self._llm = llm
+class ArchitectAgent(BaseAgent):
+    def __init__(
+        self,
+        llm: LLMProvider | BudgetedLLMClient,
+        *,
+        max_repairs: int = 1,
+        context_manager: ContextManager | None = None,
+    ) -> None:
+        super().__init__(
+            AgentRole.ARCHITECT,
+            llm,
+            max_repairs=max_repairs,
+            context_manager=context_manager,
+        )
 
     async def run(self, agent_input: ArchitectInput) -> ArchitectOutput:
-        started_at = datetime.now(UTC)
-        prompt = (
-            f"Instructions: {agent_input.instructions}\n"
-            f"Constraints: {', '.join(agent_input.constraints)}"
-        )
+        constraints_text = ", ".join(agent_input.constraints) if agent_input.constraints else "None"
+        prompt_parts = [
+            f"Instructions: {agent_input.instructions}",
+            f"Constraints: {constraints_text}",
+        ]
         if agent_input.feedback:
-            prompt += f"\nFeedback: {agent_input.feedback}"
+            prompt_parts.append(f"Feedback: {agent_input.feedback}")
+        context_block = self.format_context(agent_input.context)
+        if context_block:
+            prompt_parts.append(context_block)
 
-        response = await self._llm.complete(
-            LLMRequest(
-                messages=[
-                    LLMMessage(
-                        role=MessageRole.SYSTEM,
-                        content=(
-                            "You are FRONTMAN Architect. Return JSON matching _ArchitectPayload."
-                        ),
-                    ),
-                    LLMMessage(role=MessageRole.USER, content=prompt),
-                ],
-                response_schema=_ArchitectPayload,
-            )
+        outcome = await self.invoke_structured(
+            messages=[
+                LLMMessage(
+                    role=MessageRole.SYSTEM,
+                    content="You are FRONTMAN Architect. Return JSON matching _ArchitectPayload.",
+                ),
+                LLMMessage(role=MessageRole.USER, content="\n".join(prompt_parts)),
+            ],
+            response_schema=_ArchitectPayload,
+            context=agent_input.context,
         )
-        assert isinstance(response.parsed, _ArchitectPayload)
+        if outcome.error is not None or outcome.parsed is None:
+            return ArchitectOutput(
+                status=AgentStatus.FAILED,
+                metadata=outcome.metadata,
+                errors=[outcome.error] if outcome.error is not None else [],
+            )
+
+        parsed = outcome.parsed
         return ArchitectOutput(
             status=AgentStatus.SUCCEEDED,
-            metadata=AgentExecutionMetadata(
-                agent_role=AgentRole.ARCHITECT,
-                started_at=started_at,
-                completed_at=datetime.now(UTC),
-                model=response.model,
-                prompt_tokens=response.prompt_tokens,
-                completion_tokens=response.completion_tokens,
-            ),
-            components=response.parsed.components,
-            interfaces=response.parsed.interfaces,
-            data_flows=response.parsed.data_flows,
-            technology_tradeoffs=response.parsed.technology_tradeoffs,
-            architectural_risks=response.parsed.architectural_risks,
+            metadata=outcome.metadata,
+            components=parsed.components,
+            interfaces=parsed.interfaces,
+            data_flows=parsed.data_flows,
+            technology_tradeoffs=parsed.technology_tradeoffs,
+            architectural_risks=parsed.architectural_risks,
         )
