@@ -188,7 +188,22 @@ def status(project: str = typer.Argument(..., help="Project UUID")) -> None:
     """Show the current project workflow status."""
     project_id = _project_id(project)
     with _factory() as factory:
-        _emit(factory.inspect_project(project_id))
+        inspection = factory.inspect_project(project_id)
+        _emit(
+            {
+                "project_id": str(inspection.project.id),
+                "project_name": inspection.project.name,
+                "stage": inspection.current_stage,
+                "run_status": inspection.run_status,
+                "pending_gates": len(inspection.pending_gates),
+                "total_tasks": inspection.total_tasks,
+                "completed_tasks": inspection.completed_tasks,
+                "task_counts": inspection.task_counts,
+                "total_tokens": inspection.total_tokens,
+                "cost_usd": inspection.cost_usd,
+                "last_error": inspection.last_error,
+            }
+        )
 
 
 @app.command("logs")
