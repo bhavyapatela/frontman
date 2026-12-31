@@ -1,8 +1,13 @@
 from decimal import Decimal
+from enum import StrEnum
 
 import pytest
 from pydantic import BaseModel, Field
 
+from frontman.agents.architect import _ArchitectPayload
+from frontman.agents.implementer import _ImplementerPayload
+from frontman.agents.planner import _PlannerPayload
+from frontman.agents.task_planner import _TaskPlanPayload
 from frontman.llm import (
     CircuitBreaker,
     CircuitBreakerOpenError,
@@ -12,7 +17,9 @@ from frontman.llm import (
     DeterministicMockProvider,
     LLMInvalidResponseError,
     LLMMessage,
+    LLMProvider,
     LLMRequest,
+    LLMServerError,
     MessageRole,
     ModelPricing,
     complete_with_repair,
@@ -171,3 +178,59 @@ async def test_complete_with_repair_recovers_and_bounds_retries() -> None:
     with pytest.raises(LLMInvalidResponseError):
         await complete_with_repair(exhausted_provider, req, max_repairs=1)
     assert len(exhausted_provider.requests) == 2
+
+
+class _DeliveryPayload(BaseModel):
+    summary: str
+    highlights: list[str]
+    recommendations: list[str]
+
+
+class _SamplePriority(StrEnum):
+    LOW = "low"
+    HIGH = "high"
+
+
+class _NestedArbitraryModel(BaseModel):
+    name: str = Field(min_length=3)
+    priority: _SamplePriority
+    retries: int = Field(ge=2)
+    tags: list[str] = Field(min_length=1)
+
+
+@pytest.mark.asyncio
+async def test_deterministic_mock_provider_synthesizes_agent_and_arbitrary_schemas() -> None:
+    provider = DeterministicMockProvider()
+    assert isinstance(provider, LLMProvider)
+
+    for schema in (
+        _PlannerPayload,
+        _ArchitectPayload,
+        _TaskPlanPayload,
+        _ImplementerPayload,
+        _DeliveryPayload,
+        _NestedArbitraryModel,
+    ):
+        req = LLMRequest(
+            messages=[LLMMessage(role=MessageRole.USER, content=f"build {schema.__name__}")],
+            response_schema=schema,
+        )
+        resp = await provider.complete(req)
+        assert resp.provider == "mock"
+        assert resp.model == "mock-deterministic"
+        assert resp.usage_estimated is False
+        assert isinstance(resp.parsed, schema)
+
+
+@pytest.mark.asyncio
+async def test_deterministic_mock_provider_fault_injection_and_queue() -> None:
+    provider = DeterministicMockProvider()
+    provider.fail_next(LLMServerError("simulated outage", provider="mock"))
+    provider.enqueue("custom-ok")
+
+    req = LLMRequest(messages=[LLMMessage(role=MessageRole.USER, content="ping")])
+    with pytest.raises(LLMServerError):
+        await provider.complete(req)
+
+    resp = await provider.complete(req)
+    assert resp.content == "custom-ok"
