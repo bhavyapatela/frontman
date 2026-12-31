@@ -1,3 +1,5 @@
+from pathlib import Path
+
 from pydantic import BaseModel, Field
 
 from frontman.agents.base import BaseAgent
@@ -14,10 +16,10 @@ from frontman.agents.contracts import (
 from frontman.llm.budget import BudgetedLLMClient
 from frontman.llm.contracts import LLMMessage, MessageRole
 from frontman.llm.provider import LLMProvider
-from frontman.workspace.manager import WorkspaceManager
+from frontman.workspace.manager import WorkspaceBoundaryError, WorkspaceError, WorkspaceManager
 from frontman.workspace.runner import CommandRunner
 from frontman.workspace.safety import scan_prompt_injection
-from frontman.workspace.worktree import GitWorktreeManager
+from frontman.workspace.worktree import GitWorktreeManager, WorktreeError
 
 
 class _ImplementerPayload(BaseModel):
@@ -123,10 +125,81 @@ class ImplementerAgent(BaseAgent):
             )
 
         status = AgentStatus.BLOCKED if parsed.blockers else AgentStatus.SUCCEEDED
+        applied_edits: list[FileEdit] = []
+        commit_sha: str | None = None
+        changed_files = list(parsed.changed_files)
+        worktree_root = Path(agent_input.worktree_path)
+
+        if status == AgentStatus.SUCCEEDED and edits and self._workspace_manager is not None:
+            try:
+                self._workspace_manager.validate_workspace(worktree_root)
+                for edit in edits:
+                    target = self._workspace_manager.resolve_path(worktree_root, edit.path)
+                    if edit.action in {"create", "update"}:
+                        self._workspace_manager.write_file(
+                            worktree_root,
+                            edit.path,
+                            edit.content,
+                            overwrite=True,
+                        )
+                    elif edit.action == "delete" and target.is_file():
+                        target.unlink()
+                    applied_edits.append(edit)
+                    if edit.path not in changed_files:
+                        changed_files.append(edit.path)
+            except WorkspaceBoundaryError as exc:
+                return ImplementerOutput(
+                    status=AgentStatus.BLOCKED,
+                    metadata=outcome.metadata,
+                    changed_files=changed_files,
+                    summary=parsed.summary,
+                    blockers=[str(exc)],
+                    applied_edits=applied_edits,
+                    errors=[self.build_error(exc)],
+                )
+            except WorkspaceError as exc:
+                return ImplementerOutput(
+                    status=AgentStatus.FAILED,
+                    metadata=outcome.metadata,
+                    changed_files=changed_files,
+                    summary=parsed.summary,
+                    blockers=parsed.blockers,
+                    applied_edits=applied_edits,
+                    errors=[self.build_error(exc)],
+                )
+
+        if (
+            status == AgentStatus.SUCCEEDED
+            and self._worktree_manager is not None
+            and (applied_edits or self._workspace_manager is not None)
+        ):
+            summary_line = parsed.summary.strip().splitlines()[0] if parsed.summary.strip() else ""
+            commit_msg = f"feat(task-{agent_input.task_id}): {summary_line[:72] or 'apply edits'}"
+            try:
+                commit_sha = self._worktree_manager.commit_changes(worktree_root, commit_msg)
+            except WorktreeError as exc:
+                return ImplementerOutput(
+                    status=AgentStatus.FAILED,
+                    metadata=outcome.metadata,
+                    changed_files=changed_files,
+                    summary=parsed.summary,
+                    blockers=parsed.blockers,
+                    applied_edits=applied_edits,
+                    errors=[
+                        AgentError(
+                            category=ErrorCategory.TOOL_FAILURE,
+                            message=str(exc),
+                            recoverable=False,
+                        )
+                    ],
+                )
+
         return ImplementerOutput(
             status=status,
             metadata=outcome.metadata,
-            changed_files=parsed.changed_files,
+            changed_files=changed_files,
             summary=parsed.summary,
             blockers=parsed.blockers,
+            applied_edits=applied_edits,
+            commit_sha=commit_sha,
         )
