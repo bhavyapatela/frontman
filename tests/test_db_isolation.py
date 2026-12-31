@@ -1,7 +1,11 @@
 from pathlib import Path
 
 import pytest
+from pydantic import SecretStr
 from tests.test_db import resolve_test_database_url
+
+from frontman.core.errors import DatabaseError
+from frontman.db.session import get_db_identity
 
 
 def test_missing_test_database_url_fails(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -68,3 +72,26 @@ def test_different_test_database_succeeds(monkeypatch: pytest.MonkeyPatch, tmp_p
 
     result = resolve_test_database_url()
     assert result.get_secret_value().endswith("/frontman_test")
+
+
+def test_get_db_identity_never_exposes_credentials() -> None:
+    url = SecretStr("postgresql+psycopg://dbadmin:UltraSecretPass123@DB.Local:5433/frontman_dev")
+    identity = get_db_identity(url)
+
+    assert identity.drivername == "postgresql+psycopg"
+    assert identity.host == "db.local"
+    assert identity.port == 5433
+    assert identity.database == "frontman_dev"
+    assert identity.as_tuple() == ("db.local", 5433, "frontman_dev")
+    assert "UltraSecretPass123" not in str(identity)
+    assert "UltraSecretPass123" not in repr(identity)
+    assert "dbadmin" not in str(identity)
+
+
+def test_get_db_identity_invalid_url_raises_safe_error() -> None:
+    bad_url = SecretStr("not-a-valid-url://user:SecretPassword99@:badport/db")
+    with pytest.raises(DatabaseError) as exc_info:
+        get_db_identity(bad_url)
+
+    assert "SecretPassword99" not in str(exc_info.value)
+    assert exc_info.value.code == "INVALID_DATABASE_URL"
