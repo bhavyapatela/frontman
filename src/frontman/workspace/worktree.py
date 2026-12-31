@@ -1,0 +1,85 @@
+import subprocess
+from pathlib import Path
+
+from pydantic import BaseModel
+
+
+class WorktreeError(Exception):
+    pass
+
+
+class WorktreeInfo(BaseModel):
+    task_id: str
+    branch_name: str
+    path: Path
+    is_dirty: bool
+    head_commit: str | None
+
+
+class GitWorktreeManager:
+    def _run_git(self, repo_root: Path, args: list[str]) -> subprocess.CompletedProcess[str]:
+        proc = subprocess.run(
+            ["git", *args],
+            cwd=str(repo_root),
+            capture_output=True,
+            text=True,
+            shell=False,
+            check=False,
+        )
+        if proc.returncode != 0:
+            raise WorktreeError(f"git {' '.join(args)} failed: {proc.stderr.strip()}")
+        return proc
+
+    def worktree_path_for(self, repo_root: Path, task_id: str) -> Path:
+        return (repo_root / ".worktrees" / f"task-{task_id}").resolve()
+
+    def branch_name_for(self, task_id: str) -> str:
+        return f"frontman/task-{task_id}"
+
+    def create_worktree(
+        self, repo_root: Path, task_id: str, base_branch: str = "main"
+    ) -> WorktreeInfo:
+        wt_path = self.worktree_path_for(repo_root, task_id)
+        branch = self.branch_name_for(task_id)
+        if wt_path.exists():
+            return self.inspect_worktree(repo_root, task_id)
+        wt_path.parent.mkdir(parents=True, exist_ok=True)
+        self._run_git(repo_root, ["worktree", "add", "-b", branch, str(wt_path), base_branch])
+        return self.inspect_worktree(repo_root, task_id)
+
+    def inspect_worktree(self, repo_root: Path, task_id: str) -> WorktreeInfo:
+        wt_path = self.worktree_path_for(repo_root, task_id)
+        if not wt_path.exists():
+            raise WorktreeError(f"Worktree does not exist for task {task_id}")
+        status = self._run_git(wt_path, ["status", "--porcelain"]).stdout.strip()
+        head = self._run_git(wt_path, ["rev-parse", "HEAD"]).stdout.strip()
+        return WorktreeInfo(
+            task_id=task_id,
+            branch_name=self.branch_name_for(task_id),
+            path=wt_path,
+            is_dirty=bool(status),
+            head_commit=head or None,
+        )
+
+    def remove_worktree(self, repo_root: Path, task_id: str, *, force: bool = False) -> None:
+        info = self.inspect_worktree(repo_root, task_id)
+        if info.is_dirty and not force:
+            raise WorktreeError(
+                f"Worktree for task {task_id} has uncommitted changes; preserving for inspection."
+            )
+        args = ["worktree", "remove"]
+        if force:
+            args.append("--force")
+        args.append(str(info.path))
+        self._run_git(repo_root, args)
+
+    def ensure_integration_branch(
+        self,
+        repo_root: Path,
+        base_branch: str = "main",
+        integration_branch: str = "frontman/integration",
+    ) -> str:
+        existing = self._run_git(repo_root, ["branch", "--list", integration_branch]).stdout.strip()
+        if not existing:
+            self._run_git(repo_root, ["branch", integration_branch, base_branch])
+        return integration_branch
