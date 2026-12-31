@@ -125,6 +125,46 @@ class GitWorktreeManager:
         _flush()
         return worktrees
 
+    def _has_git_user_config(self, repo_path: Path) -> bool:
+        for key in ("user.name", "user.email"):
+            proc = subprocess.run(
+                ["git", "config", "--get", key],
+                cwd=str(repo_path),
+                capture_output=True,
+                text=True,
+                shell=False,
+                check=False,
+            )
+            if proc.returncode != 0 or not proc.stdout.strip():
+                return False
+        return True
+
+    def commit_changes(self, worktree_path: Path, message: str) -> str | None:
+        if not worktree_path.is_dir():
+            raise WorktreeError(f"Worktree path does not exist: {worktree_path}")
+        if not message.strip():
+            raise WorktreeError("Commit message must not be empty.")
+
+        self._run_git(worktree_path, ["add", "-A"])
+        status = self._run_git(worktree_path, ["status", "--porcelain"]).stdout.strip()
+        if not status:
+            return None
+
+        commit_args: list[str] = []
+        if not self._has_git_user_config(worktree_path):
+            commit_args.extend(
+                [
+                    "-c",
+                    "user.name=FRONTMAN Bot",
+                    "-c",
+                    "user.email=frontman@local.invalid",
+                ]
+            )
+        commit_args.extend(["commit", "-m", message])
+        self._run_git(worktree_path, commit_args)
+        head = self._run_git(worktree_path, ["rev-parse", "HEAD"]).stdout.strip()
+        return head or None
+
     def ensure_integration_branch(
         self,
         repo_root: Path,
