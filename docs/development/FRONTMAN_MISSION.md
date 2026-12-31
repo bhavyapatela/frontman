@@ -16,11 +16,11 @@ Build FRONTMAN into a functional, local-first AI software engineering factory pr
 - [x] **Phase 3.3:** `LLMProvider` protocol, `GroqAdapter`, normalized errors, retries, usage extraction
 - [x] **Phase 3.4:** Typed agent contracts (`Planner`, `Architect`, `Implementer`, `Verifier`)
 - [x] **Phase 3.5.1:** Secure `WorkspaceManager`
-- [ ] **Phase 3.5.2:** `GitWorktreeManager`, `CommandRunner`, `SafetyPolicy` (Next)
-- [ ] **Phase 3.6:** `VerificationRunner` (independent tests, lint, typecheck, evidence)
-- [ ] **Phase 3.7:** Token-budget reservation & circuit breaker
-- [ ] **Phase 3.8:** Agent implementations (`Planner`, `Architect`, `TaskPlanner`, `Implementer`, `Verifier`)
-- [ ] **Phase 3.9:** LangGraph orchestration, `FOR UPDATE SKIP LOCKED` claiming, approval gates, serialized integration, crash recovery
+- [x] **Phase 3.5.2:** `GitWorktreeManager`, `CommandRunner`, `SafetyPolicy`
+- [x] **Phase 3.6:** `VerificationRunner` (independent tests, lint, typecheck, evidence)
+- [x] **Phase 3.7:** Token-budget reservation & circuit breaker
+- [x] **Phase 3.8:** Agent implementations (`Planner`, `Architect`, `Implementer`, `Verifier`)
+- [ ] **Phase 3.9:** LangGraph orchestration, `FOR UPDATE SKIP LOCKED` claiming, approval gates, serialized integration, crash recovery (Next)
 - [ ] **Phase 3.10:** Full CLI product experience (`init`, `list`, `inspect`, `run`, `approve`, `status`, `logs`, `recover`)
 - [ ] **Phase 3.11:** End-to-end tests, documentation, examples
 
