@@ -3,13 +3,18 @@ from pathlib import Path
 
 from frontman.agents.base import BaseAgent
 from frontman.agents.contracts import (
+    AgentError,
     AgentRole,
     AgentStatus,
+    ErrorCategory,
     SecurityReviewInput,
     SecurityReviewOutput,
     VerificationDecision,
     VerificationFinding,
 )
+from frontman.security.audit import SecurityAuditService
+from frontman.workspace.manager import WorkspaceBoundaryError, WorkspaceError, WorkspaceManager
+from frontman.workspace.safety import scan_prompt_injection
 
 __all__ = [
     "SecurityReviewInput",
@@ -38,6 +43,11 @@ _UNSAFE_CALL_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("os_system", re.compile(r"\bos\.system\s*\(")),
 )
 
+_PATH_TRAVERSAL_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("parent_dir_traversal", re.compile(r"""(?:^|["'\s/\\])\.\.[/\\]""")),
+    ("dotenv_reference", re.compile(r"""(?:^|["'\s/\\])\.env(?:\.[A-Za-z0-9_.-]+)?\b""")),
+)
+
 _YAML_LOAD_RE = re.compile(r"\byaml\.load\s*\(([^)]*)\)", re.DOTALL)
 
 
@@ -50,53 +60,164 @@ def _has_unsafe_yaml_load(text: str) -> bool:
 
 
 class SecurityReviewerAgent(BaseAgent):
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        audit_service: SecurityAuditService | None = None,
+        *,
+        workspace_manager: WorkspaceManager | None = None,
+    ) -> None:
         super().__init__(AgentRole.SECURITY_REVIEWER)
+        self._audit_service = audit_service
+        self._workspace_manager = workspace_manager or WorkspaceManager()
+
+    def _record_finding(
+        self,
+        findings: list[VerificationFinding],
+        *,
+        agent_input: SecurityReviewInput,
+        event_type: str,
+        severity: str,
+        message: str,
+        location: str | None,
+    ) -> None:
+        findings.append(
+            VerificationFinding(
+                severity=severity,
+                message=message,
+                location=location,
+            )
+        )
+        if self._audit_service is not None:
+            self._audit_service.record_event(
+                event_type=event_type,
+                decision="deny" if severity in {"critical", "high"} else "flag",
+                reason=message,
+                actor=AgentRole.SECURITY_REVIEWER.value,
+                severity=severity,
+                project_id=agent_input.context.project_id,
+                task_id=agent_input.context.task_id,
+                details={"location": location} if location is not None else {},
+            )
 
     async def run(self, agent_input: SecurityReviewInput) -> SecurityReviewOutput:
         started_at = self.start_timer()
         root = Path(agent_input.worktree_path)
         findings: list[VerificationFinding] = []
 
+        for marker in scan_prompt_injection(agent_input.instructions):
+            self._record_finding(
+                findings,
+                agent_input=agent_input,
+                event_type="prompt_injection",
+                severity="high",
+                message=f"Prompt injection marker detected in instructions: {marker}",
+                location="instructions",
+            )
+
         for rel in agent_input.changed_files:
-            target = root / rel
+            try:
+                target = self._workspace_manager.resolve_path(root, rel)
+            except WorkspaceBoundaryError as exc:
+                self._record_finding(
+                    findings,
+                    agent_input=agent_input,
+                    event_type="secret_protection",
+                    severity="critical",
+                    message=f"Blocked path or secret file referenced: {exc}",
+                    location=rel,
+                )
+                continue
+            except WorkspaceError:
+                continue
+
             if not target.is_file():
                 continue
-            text = target.read_text(encoding="utf-8", errors="replace")
+
+            try:
+                text = self._workspace_manager.read_file(root, rel)
+            except WorkspaceBoundaryError as exc:
+                self._record_finding(
+                    findings,
+                    agent_input=agent_input,
+                    event_type="secret_protection",
+                    severity="critical",
+                    message=f"Blocked path or secret file referenced: {exc}",
+                    location=rel,
+                )
+                continue
+            except WorkspaceError:
+                continue
 
             for label, pattern in _SECRET_PATTERNS:
                 if pattern.search(text):
-                    findings.append(
-                        VerificationFinding(
-                            severity="critical",
-                            message=f"Potential hardcoded secret detected ({label}).",
-                            location=rel,
-                        )
+                    self._record_finding(
+                        findings,
+                        agent_input=agent_input,
+                        event_type="secret_exposure",
+                        severity="critical",
+                        message=f"Potential hardcoded secret detected ({label}).",
+                        location=rel,
                     )
 
             for label, pattern in _UNSAFE_CALL_PATTERNS:
                 if pattern.search(text):
-                    findings.append(
-                        VerificationFinding(
-                            severity="high",
-                            message=f"Unsafe call pattern detected ({label}).",
-                            location=rel,
-                        )
+                    self._record_finding(
+                        findings,
+                        agent_input=agent_input,
+                        event_type="unsafe_code",
+                        severity="high",
+                        message=f"Unsafe call pattern detected ({label}).",
+                        location=rel,
                     )
 
             if _has_unsafe_yaml_load(text):
-                findings.append(
-                    VerificationFinding(
+                self._record_finding(
+                    findings,
+                    agent_input=agent_input,
+                    event_type="unsafe_code",
+                    severity="high",
+                    message="Unsafe call pattern detected (yaml.load without SafeLoader).",
+                    location=rel,
+                )
+
+            for label, pattern in _PATH_TRAVERSAL_PATTERNS:
+                if pattern.search(text):
+                    self._record_finding(
+                        findings,
+                        agent_input=agent_input,
+                        event_type="path_escape",
                         severity="high",
-                        message="Unsafe call pattern detected (yaml.load without SafeLoader).",
+                        message=f"Potential path traversal or secret reference ({label}).",
                         location=rel,
                     )
+
+            for marker in scan_prompt_injection(text):
+                self._record_finding(
+                    findings,
+                    agent_input=agent_input,
+                    event_type="prompt_injection",
+                    severity="high",
+                    message=f"Prompt injection marker detected in file: {marker}",
+                    location=rel,
                 )
 
         has_blocking = any(f.severity in {"critical", "high"} for f in findings)
+        errors = (
+            [
+                AgentError(
+                    category=ErrorCategory.VERIFICATION_FAILURE,
+                    message=f"Security review failed with {len(findings)} finding(s).",
+                    recoverable=False,
+                    details={"finding_count": len(findings)},
+                )
+            ]
+            if has_blocking
+            else []
+        )
         return SecurityReviewOutput(
             status=AgentStatus.FAILED if has_blocking else AgentStatus.SUCCEEDED,
             metadata=self.build_metadata(started_at),
+            errors=errors,
             decision=VerificationDecision.FAIL if has_blocking else VerificationDecision.PASS,
             findings=findings,
         )
