@@ -1,3 +1,4 @@
+import fnmatch
 from enum import StrEnum
 
 from pydantic import BaseModel
@@ -21,8 +22,20 @@ _ALLOWED_GIT_SUBCOMMANDS = frozenset(
 _APPROVAL_GIT_SUBCOMMANDS = frozenset({"merge", "checkout", "switch"})
 _DENIED_GIT_SUBCOMMANDS = frozenset({"push", "reset", "clean", "rebase"})
 _ALLOWED_BINARIES = frozenset({"pytest", "ruff", "mypy", "python", "python3"})
-_APPROVAL_BINARIES = frozenset({"alembic", "pip", "pip3", "uv", "npm", "pnpm", "curl", "wget"})
+_APPROVAL_BINARIES = frozenset({"alembic", "pip", "pip3", "uv", "npm", "pnpm"})
+_NETWORK_EXFIL_BINARIES = frozenset(
+    {"curl", "wget", "nc", "ncat", "ssh", "scp", "ftp", "iwr", "invoke-webrequest"}
+)
 _DENIED_BINARIES = frozenset({"rm", "rmdir", "del", "erase", "format", "shutdown", "reboot"})
+_SECRET_PATTERNS: tuple[str, ...] = (
+    ".env",
+    ".env.*",
+    "*.pem",
+    "*.key",
+    "id_rsa",
+    "id_ed25519",
+    "secrets.*",
+)
 _SHELL_INTERPRETERS = frozenset(
     {"sh", "bash", "cmd", "powershell", "pwsh", "zsh", "fish", "ksh", "dash"}
 )
@@ -39,6 +52,22 @@ _SHELL_METACHARACTERS: tuple[str, ...] = (
     "\r",
     "\x00",
 )
+
+
+def _contains_secret_pattern(arg: str) -> str | None:
+    lowered = arg.lower()
+    if ".env" in lowered:
+        # Check whether .env appears as a segment or .env* filename
+        for token in lowered.replace("=", "/").replace("\\", "/").split("/"):
+            if token == ".env" or fnmatch.fnmatch(token, ".env.*"):
+                return token
+        return ".env"
+    for part in lowered.replace("=", "/").replace("\\", "/").split("/"):
+        if not part:
+            continue
+        if any(fnmatch.fnmatch(part, pattern) for pattern in _SECRET_PATTERNS):
+            return part
+    return None
 
 
 class SafetyPolicy:
@@ -58,14 +87,13 @@ class SafetyPolicy:
                         reason=f"Shell metacharacter '{meta}' is not permitted in arguments.",
                         category="shell_injection",
                     )
-
-        joined = " ".join(command).lower()
-        if ".env" in joined:
-            return SafetyEvaluation(
-                decision=PolicyDecision.DENY,
-                reason="Direct access to .env is blocked.",
-                category="secret_protection",
-            )
+            secret_match = _contains_secret_pattern(arg)
+            if secret_match is not None:
+                return SafetyEvaluation(
+                    decision=PolicyDecision.DENY,
+                    reason=f"Access to secret file pattern '{secret_match}' is blocked.",
+                    category="secret_protection",
+                )
 
         binary = command[0].lower().rsplit("/", 1)[-1].rsplit("\\", 1)[-1]
         if binary.endswith(".exe"):
@@ -76,6 +104,13 @@ class SafetyPolicy:
                 decision=PolicyDecision.DENY,
                 reason=f"Shell interpreter '{binary}' is blocked.",
                 category="shell_interpreter",
+            )
+
+        if binary in _NETWORK_EXFIL_BINARIES:
+            return SafetyEvaluation(
+                decision=PolicyDecision.DENY,
+                reason=f"Network exfiltration binary '{binary}' is blocked.",
+                category="network_exfiltration",
             )
 
         if binary in _DENIED_BINARIES:
