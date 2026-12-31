@@ -1,0 +1,169 @@
+from datetime import datetime
+from enum import StrEnum
+from typing import Any
+from uuid import UUID, uuid4
+
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+
+class AgentRole(StrEnum):
+    PLANNER = "planner"
+    ARCHITECT = "architect"
+    IMPLEMENTER = "implementer"
+    VERIFIER = "verifier"
+
+
+class AgentStatus(StrEnum):
+    SUCCEEDED = "succeeded"
+    FAILED = "failed"
+    BLOCKED = "blocked"
+    NEEDS_INPUT = "needs_input"
+
+
+class ArtifactType(StrEnum):
+    REQUIREMENTS = "requirements"
+    SPEC = "spec"
+    ARCHITECTURE = "architecture"
+    TASK_PLAN = "task_plan"
+    IMPLEMENTATION = "implementation"
+    VERIFICATION_EVIDENCE = "verification_evidence"
+
+
+class ErrorCategory(StrEnum):
+    INVALID_OUTPUT = "invalid_output"
+    MISSING_CONTEXT = "missing_context"
+    EXECUTION_FAILURE = "execution_failure"
+    TIMEOUT = "timeout"
+    TOKEN_LIMIT_EXHAUSTED = "token_limit_exhausted"
+    TOOL_FAILURE = "tool_failure"
+    VERIFICATION_FAILURE = "verification_failure"
+
+
+class VerificationDecision(StrEnum):
+    PASS = "PASS"
+    FAIL = "FAIL"
+    BLOCKED = "BLOCKED"
+    INCONCLUSIVE = "INCONCLUSIVE"
+
+
+class ArtifactReference(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    artifact_id: UUID
+    artifact_type: ArtifactType
+    version: int = Field(ge=1)
+    checksum: str = Field(min_length=1)
+    summary: str | None = None
+
+
+class AcceptanceCriterion(BaseModel):
+    id: str = Field(min_length=1)
+    description: str = Field(min_length=1)
+    verified: bool = False
+
+
+class AgentError(BaseModel):
+    category: ErrorCategory
+    message: str = Field(min_length=1)
+    recoverable: bool
+    details: dict[str, Any] = Field(default_factory=dict)
+
+
+class AgentExecutionMetadata(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    execution_id: UUID = Field(default_factory=uuid4)
+    agent_role: AgentRole
+    started_at: datetime
+    completed_at: datetime | None = None
+    model: str | None = None
+    prompt_tokens: int | None = Field(default=None, ge=0)
+    completion_tokens: int | None = Field(default=None, ge=0)
+
+
+class AgentContext(BaseModel):
+    project_id: UUID
+    task_id: UUID | None = None
+    artifact_refs: list[ArtifactReference] = Field(default_factory=list)
+    scoped_files: list[str] = Field(default_factory=list)
+    provenance: str | None = None
+
+
+class AgentInput(BaseModel):
+    context: AgentContext
+    instructions: str = Field(min_length=1)
+
+
+class AgentOutput(BaseModel):
+    status: AgentStatus
+    metadata: AgentExecutionMetadata
+    errors: list[AgentError] = Field(default_factory=list)
+
+
+class PlannerInput(AgentInput):
+    raw_idea: str = Field(min_length=1)
+    feedback: str | None = None
+
+
+class PlannerOutput(AgentOutput):
+    functional_requirements: list[str] = Field(default_factory=list)
+    non_functional_requirements: list[str] = Field(default_factory=list)
+    missing_information: list[str] = Field(default_factory=list)
+    assumptions: list[str] = Field(default_factory=list)
+    risks: list[str] = Field(default_factory=list)
+
+
+class ArchitectInput(AgentInput):
+    constraints: list[str] = Field(default_factory=list)
+    feedback: str | None = None
+
+
+class ArchitectOutput(AgentOutput):
+    components: list[str] = Field(default_factory=list)
+    interfaces: list[str] = Field(default_factory=list)
+    data_flows: list[str] = Field(default_factory=list)
+    technology_tradeoffs: list[str] = Field(default_factory=list)
+    architectural_risks: list[str] = Field(default_factory=list)
+
+
+class ImplementerInput(AgentInput):
+    task_id: UUID
+    worktree_path: str = Field(min_length=1)
+    acceptance_criteria: list[AcceptanceCriterion] = Field(min_length=1)
+
+
+class ImplementerOutput(AgentOutput):
+    changed_files: list[str] = Field(default_factory=list)
+    summary: str = ""
+    blockers: list[str] = Field(default_factory=list)
+
+
+class VerificationFinding(BaseModel):
+    severity: str = Field(min_length=1)
+    message: str = Field(min_length=1)
+    location: str | None = None
+
+
+class VerifierInput(AgentInput):
+    task_id: UUID
+    worktree_path: str = Field(min_length=1)
+    acceptance_criteria: list[AcceptanceCriterion] = Field(min_length=1)
+    changed_files: list[str] = Field(default_factory=list)
+
+
+class VerifierOutput(AgentOutput):
+    decision: VerificationDecision
+    criteria_evaluation: list[AcceptanceCriterion] = Field(default_factory=list)
+    evidence_refs: list[ArtifactReference] = Field(default_factory=list)
+    failed_checks: list[str] = Field(default_factory=list)
+    findings: list[VerificationFinding] = Field(default_factory=list)
+    recommendations: list[str] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def _require_evidence_for_pass(self) -> "VerifierOutput":
+        if self.decision == VerificationDecision.PASS:
+            if not self.evidence_refs:
+                raise ValueError("PASS decision requires at least one evidence_ref.")
+            if self.failed_checks:
+                raise ValueError("PASS decision cannot have failed_checks.")
+        return self
