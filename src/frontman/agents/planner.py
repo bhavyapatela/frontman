@@ -78,12 +78,23 @@ class PlannerAgent(BaseAgent):
             )
 
         parsed = outcome.parsed
+        combined_missing = list(parsed.missing_information)
+        for item in parsed.blocking_missing_information:
+            if item not in combined_missing:
+                combined_missing.append(item)
+
+        needs_input = (
+            parsed.requires_input
+            or bool(parsed.blocking_missing_information)
+            or (agent_input.require_clarification and bool(combined_missing))
+        )
+        status = AgentStatus.NEEDS_INPUT if needs_input else AgentStatus.SUCCEEDED
         return PlannerOutput(
-            status=AgentStatus.SUCCEEDED,
+            status=status,
             metadata=outcome.metadata,
             functional_requirements=parsed.functional_requirements,
             non_functional_requirements=parsed.non_functional_requirements,
-            missing_information=parsed.missing_information,
+            missing_information=combined_missing,
             assumptions=parsed.assumptions,
             risks=parsed.risks,
             spec_summary=_synthesize_spec_summary(agent_input.raw_idea, parsed),
