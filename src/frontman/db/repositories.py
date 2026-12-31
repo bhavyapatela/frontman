@@ -300,12 +300,20 @@ class ExecutionLogRepository:
         session.flush()
         return log
 
-    def list_for_project(self, session: Session, project_id: uuid.UUID) -> list[ExecutionLog]:
+    def list_for_project(
+        self,
+        session: Session,
+        project_id: uuid.UUID,
+        *,
+        limit: int | None = None,
+    ) -> list[ExecutionLog]:
         stmt = (
             select(ExecutionLog)
             .where(ExecutionLog.project_id == project_id)
             .order_by(ExecutionLog.created_at.asc())
         )
+        if limit is not None:
+            stmt = stmt.limit(limit)
         return list(session.scalars(stmt))
 
 
@@ -337,3 +345,41 @@ class TokenUsageRepository:
         session.add(usage)
         session.flush()
         return usage
+
+    def list_for_project(
+        self,
+        session: Session,
+        project_id: uuid.UUID,
+        *,
+        task_id: uuid.UUID | None = None,
+    ) -> list[TokenUsage]:
+        stmt = select(TokenUsage).where(TokenUsage.project_id == project_id)
+        if task_id is not None:
+            stmt = stmt.where(TokenUsage.task_id == task_id)
+        stmt = stmt.order_by(TokenUsage.created_at.asc())
+        return list(session.scalars(stmt))
+
+    def sum_tokens_and_cost(
+        self,
+        session: Session,
+        project_id: uuid.UUID,
+        *,
+        task_id: uuid.UUID | None = None,
+    ) -> tuple[int, Decimal]:
+        stmt = select(
+            func.coalesce(func.sum(TokenUsage.prompt_tokens + TokenUsage.completion_tokens), 0),
+            func.coalesce(func.sum(TokenUsage.cost_usd), Decimal("0.000000")),
+        ).where(TokenUsage.project_id == project_id)
+        if task_id is not None:
+            stmt = stmt.where(TokenUsage.task_id == task_id)
+        row = session.execute(stmt).one()
+        total_tokens = int(row[0] or 0)
+        raw_cost = row[1]
+        total_cost = (
+            raw_cost
+            if isinstance(raw_cost, Decimal)
+            else Decimal(str(raw_cost))
+            if raw_cost is not None
+            else Decimal("0.000000")
+        )
+        return total_tokens, total_cost
