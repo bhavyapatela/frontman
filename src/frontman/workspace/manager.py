@@ -5,6 +5,7 @@ from pathlib import Path
 from pydantic import BaseModel
 
 DEFAULT_PROTECTED_PATHS = frozenset({".git", ".env"})
+DEFAULT_MAX_FILE_BYTES = 5 * 1024 * 1024
 DEFAULT_SECRET_PATTERNS: tuple[str, ...] = (
     ".git",
     ".env",
@@ -41,7 +42,10 @@ class WorkspaceManager:
         self,
         protected_paths: frozenset[str] | None = None,
         secret_patterns: tuple[str, ...] | None = None,
+        max_file_bytes: int = DEFAULT_MAX_FILE_BYTES,
     ) -> None:
+        if max_file_bytes <= 0:
+            raise WorkspaceError("max_file_bytes must be a positive integer.")
         self._protected_paths = (
             protected_paths if protected_paths is not None else DEFAULT_PROTECTED_PATHS
         )
@@ -49,6 +53,11 @@ class WorkspaceManager:
         self._secret_patterns = (
             secret_patterns if secret_patterns is not None else DEFAULT_SECRET_PATTERNS
         )
+        self._max_file_bytes = max_file_bytes
+
+    @property
+    def max_file_bytes(self) -> int:
+        return self._max_file_bytes
 
     def _is_protected_segment(self, segment: str) -> bool:
         lowered = segment.lower()
@@ -133,7 +142,24 @@ class WorkspaceManager:
         target = self.resolve_path(workspace_root, relative_path)
         if not target.is_file():
             raise WorkspaceNotFoundError(f"File not found: {relative_path}")
-        return target.read_text(encoding="utf-8")
+        size = target.stat().st_size
+        if size > self._max_file_bytes:
+            raise WorkspaceError(
+                f"File exceeds maximum allowed size ({self._max_file_bytes} bytes): "
+                f"{relative_path}"
+            )
+        raw = target.read_bytes()
+        if len(raw) > self._max_file_bytes:
+            raise WorkspaceError(
+                f"File exceeds maximum allowed size ({self._max_file_bytes} bytes): "
+                f"{relative_path}"
+            )
+        if b"\x00" in raw:
+            raise WorkspaceError(f"Binary or null-byte file is not permitted: {relative_path}")
+        try:
+            return raw.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise WorkspaceError(f"File is not valid UTF-8 text: {relative_path}") from exc
 
     def write_file(
         self,
@@ -143,6 +169,12 @@ class WorkspaceManager:
         *,
         overwrite: bool = True,
     ) -> Path:
+        encoded = content.encode("utf-8")
+        if len(encoded) > self._max_file_bytes:
+            raise WorkspaceError(
+                f"Content exceeds maximum allowed size ({self._max_file_bytes} bytes): "
+                f"{relative_path}"
+            )
         target = self.resolve_path(workspace_root, relative_path)
         if target.exists() and not overwrite:
             raise WorkspaceError(f"File already exists and overwrite=False: {relative_path}")
