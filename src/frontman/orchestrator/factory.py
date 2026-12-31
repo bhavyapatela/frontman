@@ -1,4 +1,5 @@
 import hashlib
+import hmac
 import json
 import uuid
 from collections.abc import Iterator
@@ -20,7 +21,7 @@ from frontman.agents.security_reviewer import SecurityReviewerAgent
 from frontman.agents.task_planner import TaskPlannerAgent
 from frontman.agents.verifier import VerifierAgent
 from frontman.core.config import Settings, load_settings
-from frontman.core.errors import DatabaseError
+from frontman.core.errors import DatabaseError, RecoveryError, WorkflowError
 from frontman.db.models import ApprovalGate, Artifact, Project, Task
 from frontman.db.repositories import (
     ApprovalGateRepository,
@@ -40,12 +41,17 @@ from frontman.llm.cost import CostEstimator
 from frontman.llm.groq_adapter import GroqAdapter
 from frontman.llm.mock_provider import DeterministicMockProvider
 from frontman.llm.provider import LLMProvider
-from frontman.orchestrator.approvals import ApprovalManager
+from frontman.orchestrator.approvals import ApprovalManager, GateType
 from frontman.orchestrator.artifacts import ArtifactService
+from frontman.orchestrator.graph import PAUSABLE_GATES, TERMINAL_STAGES
 from frontman.orchestrator.integrator import IntegrationCoordinator, IntegrationResult
 from frontman.orchestrator.recovery import RecoveryManager
 from frontman.orchestrator.scheduler import TaskScheduler
-from frontman.orchestrator.state import WorkflowStage
+from frontman.orchestrator.state import (
+    WorkflowStage,
+    WorkflowState,
+    compute_checkpoint_checksum,
+)
 from frontman.orchestrator.workflow import FrontmanWorkflow
 from frontman.security.audit import SecurityAuditService
 from frontman.verification.runner import VerificationRunner
@@ -540,3 +546,195 @@ class FactoryOrchestrator:
                 cost_usd=cost_usd,
                 last_error=run.last_error if run is not None else None,
             )
+
+    @staticmethod
+    def _status_for_stage(stage: WorkflowStage) -> str:
+        if stage in PAUSABLE_GATES:
+            return "waiting_approval"
+        if stage == WorkflowStage.DELIVERED:
+            return "completed"
+        if stage == WorkflowStage.FAILED:
+            return "failed"
+        if stage == WorkflowStage.BLOCKED:
+            return "blocked"
+        return "running"
+
+    def _to_progress(self, state: WorkflowState) -> WorkflowProgress:
+        return WorkflowProgress(
+            project_id=state.project_id,
+            run_id=state.run_id,
+            stage=state.stage,
+            status=self._status_for_stage(state.stage),
+            pending_gate_id=state.pending_gate_id,
+            active_task_ids=list(state.active_task_ids),
+            artifact_ids=dict(state.artifact_ids),
+            high_risk_reason=state.high_risk_reason,
+            last_error=state.last_error,
+        )
+
+    def _load_workflow_state(self, session: Session, project_id: uuid.UUID) -> WorkflowState:
+        self._require_project(session, project_id)
+        run = self._run_repo.get_latest_for_project(session, project_id)
+        if run is None:
+            raise WorkflowError(
+                f"No workflow run found for project {project_id}; call submit_idea first.",
+                code="WORKFLOW_RUN_NOT_FOUND",
+                context={"project_id": str(project_id)},
+            )
+        checkpoint = self._checkpoint_repo.get_latest_for_run(
+            session, run.id
+        ) or self._checkpoint_repo.get_latest_for_project(session, project_id)
+
+        if checkpoint is not None:
+            expected = compute_checkpoint_checksum(checkpoint.state_payload)
+            if not checkpoint.checksum or not hmac.compare_digest(checkpoint.checksum, expected):
+                raise RecoveryError(
+                    "Workflow checkpoint checksum verification failed.",
+                    code="CHECKPOINT_CHECKSUM_MISMATCH",
+                    context={"project_id": str(project_id), "checkpoint_id": str(checkpoint.id)},
+                )
+            state = WorkflowState.from_checkpoint_payload(checkpoint.state_payload)
+            if state.run_id is None:
+                state.run_id = run.id
+            return state
+
+        return WorkflowState(
+            project_id=project_id,
+            run_id=run.id,
+            raw_idea=run.raw_idea,
+            stage=WorkflowStage(run.current_stage),
+            pending_gate_id=run.pending_gate_id,
+            last_error=run.last_error,
+        )
+
+    def _persist_state(self, state: WorkflowState) -> None:
+        payload = state.to_checkpoint_payload()
+        checksum = compute_checkpoint_checksum(payload)
+        with self._session() as session:
+            if state.run_id is not None:
+                completed_at = self._utcnow() if state.stage in TERMINAL_STAGES else None
+                self._run_repo.update_state(
+                    session,
+                    state.run_id,
+                    current_stage=state.stage.value,
+                    status=self._status_for_stage(state.stage),
+                    pending_gate_id=state.pending_gate_id,
+                    clear_pending_gate=state.pending_gate_id is None,
+                    last_error=state.last_error,
+                    clear_last_error=state.last_error is None,
+                    completed_at=completed_at,
+                )
+                step_idx = self._checkpoint_repo.get_next_step_index(session, state.run_id)
+                self._checkpoint_repo.create(
+                    session,
+                    run_id=state.run_id,
+                    project_id=state.project_id,
+                    step_index=step_idx,
+                    stage=state.stage.value,
+                    state_payload=payload,
+                    checksum=checksum,
+                )
+            self._project_repo.update_stage(session, state.project_id, state.stage.value)
+
+    async def submit_idea(self, project_id: uuid.UUID, raw_idea: str) -> WorkflowProgress:
+        if not raw_idea.strip():
+            raise WorkflowError(
+                "raw_idea must not be empty.",
+                code="EMPTY_IDEA",
+                context={"project_id": str(project_id)},
+            )
+        with self._session() as session:
+            self._require_project(session, project_id)
+
+        state = WorkflowState(project_id=project_id, raw_idea=raw_idea)
+        updated = await self._workflow.step(state, raw_idea=raw_idea)
+        return self._to_progress(updated)
+
+    async def run_project(
+        self,
+        project_id: uuid.UUID,
+        *,
+        max_concurrency: int = 4,
+    ) -> WorkflowProgress:
+        with self._session() as session:
+            project = self._require_project(session, project_id)
+            repo_path = Path(project.repo_path)
+            state = self._load_workflow_state(session, project_id)
+
+        while state.stage not in TERMINAL_STAGES:
+            if state.stage in PAUSABLE_GATES:
+                if state.pending_gate_id is None:
+                    break
+                with self._session() as session:
+                    gate = self._approval_manager.get_gate(session, state.pending_gate_id)
+                    gate_status = gate.status if gate is not None else None
+                    gate_feedback = gate.feedback if gate is not None else None
+                if gate_status == "pending" or gate_status is None:
+                    break
+                state = self._workflow.apply_gate_decision(
+                    state,
+                    approved=(gate_status == "approved"),
+                    feedback=gate_feedback,
+                )
+                continue
+
+            if state.stage in {
+                WorkflowStage.INIT,
+                WorkflowStage.PLANNING,
+                WorkflowStage.TASK_PLANNING,
+            }:
+                state = await self._workflow.step(state)
+                continue
+
+            if state.stage in {
+                WorkflowStage.DISPATCH,
+                WorkflowStage.IMPLEMENT,
+                WorkflowStage.VERIFY,
+                WorkflowStage.INTEGRATE,
+            }:
+                high_risk_approved = state.high_risk_approved
+                state.high_risk_approved = False
+                state.high_risk_reason = None
+
+                schedule_outcome = await self._scheduler.run_project_tasks(
+                    project_id=project_id,
+                    repo_root=repo_path,
+                    max_concurrency=max_concurrency,
+                    high_risk_approved=high_risk_approved,
+                )
+                if schedule_outcome.high_risk_gate_id is not None:
+                    state.stage = WorkflowStage.GATE_HIGH_RISK
+                    state.pending_gate_id = schedule_outcome.high_risk_gate_id
+                    state.high_risk_reason = schedule_outcome.high_risk_reason
+                    state.resume_stage = WorkflowStage.DISPATCH
+                    self._persist_state(state)
+                    break
+
+                if schedule_outcome.all_completed:
+                    with self._session() as session:
+                        gate = self._approval_manager.ensure_pending_gate(
+                            session,
+                            project_id=project_id,
+                            gate_type=GateType.FINAL_DELIVERY,
+                        )
+                        state.pending_gate_id = gate.id
+                    state.stage = WorkflowStage.GATE_DELIVERY
+                    self._persist_state(state)
+                    break
+
+                state.stage = (
+                    WorkflowStage.BLOCKED
+                    if schedule_outcome.blocked_task_ids
+                    else WorkflowStage.FAILED
+                )
+                state.pending_gate_id = None
+                state.last_error = (
+                    f"Task execution incomplete: {len(schedule_outcome.failed_task_ids)} failed, "
+                    f"{len(schedule_outcome.blocked_task_ids)} blocked."
+                )
+                self._persist_state(state)
+                break
+
+            break
+
+        return self._to_progress(state)
