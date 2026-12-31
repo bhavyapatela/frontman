@@ -1,7 +1,7 @@
 from collections.abc import Iterator
 from decimal import Decimal
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated, Any, TypeAlias
 from uuid import UUID
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
@@ -35,12 +35,21 @@ def get_factory(settings: Settings | None = None) -> Iterator[FactoryOrchestrato
         yield factory
 
 
+def factory_dependency(request: Request) -> Iterator[FactoryOrchestrator]:
+    settings = getattr(request.app.state, "frontman_settings", None)
+    yield from get_factory(settings)
+
+
+FactoryDependency: TypeAlias = Annotated[FactoryOrchestrator, Depends(factory_dependency)]
+
+
 def create_app(*, settings: Settings | None = None) -> FastAPI:
     app = FastAPI(
         title="FRONTMAN Control Center API",
         version="0.1.0",
         description="Local HTTP adapter for persisted FRONTMAN workflow state.",
     )
+    app.state.frontman_settings = settings
     app.add_middleware(
         CORSMiddleware,
         allow_origins=["http://localhost:3000", "http://127.0.0.1:3000"],
@@ -48,12 +57,6 @@ def create_app(*, settings: Settings | None = None) -> FastAPI:
         allow_methods=["GET", "POST"],
         allow_headers=["Content-Type"],
     )
-
-    def factory_dependency() -> Iterator[FactoryOrchestrator]:
-        yield from get_factory(settings)
-
-    FactoryDependency = Annotated[FactoryOrchestrator, Depends(factory_dependency)]
-    app.state.factory_dependency = factory_dependency
 
     @app.exception_handler(FrontmanError)
     async def handle_frontman_error(_request: Request, exc: FrontmanError) -> JSONResponse:
