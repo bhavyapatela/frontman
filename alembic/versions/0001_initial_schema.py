@@ -62,7 +62,9 @@ def upgrade() -> None:
             ondelete="RESTRICT",
         ),
         sa.PrimaryKeyConstraint("id", name=op.f("pk_artifacts")),
-        sa.UniqueConstraint("project_id", "type", "version", name="uq_artifacts_project_type_version"),
+        sa.UniqueConstraint(
+            "project_id", "type", "version", name="uq_artifacts_project_type_version"
+        ),
     )
 
     op.create_table(
@@ -201,7 +203,9 @@ def upgrade() -> None:
         ),
         sa.PrimaryKeyConstraint("id", name=op.f("pk_execution_logs")),
     )
-    op.create_index("ix_execution_logs_project_created", "execution_logs", ["project_id", "created_at"])
+    op.create_index(
+        "ix_execution_logs_project_created", "execution_logs", ["project_id", "created_at"]
+    )
 
     op.create_table(
         "token_usage",

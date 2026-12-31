@@ -7,7 +7,17 @@ from pydantic import BaseModel
 from frontman.workspace.safety import PolicyDecision, SafetyPolicy
 
 _SAFE_ENV_KEYS = frozenset(
-    {"PATH", "SYSTEMROOT", "WINDIR", "TEMP", "TMP", "HOME", "USERPROFILE", "VIRTUAL_ENV", "PYTHONPATH"}
+    {
+        "PATH",
+        "SYSTEMROOT",
+        "WINDIR",
+        "TEMP",
+        "TMP",
+        "HOME",
+        "USERPROFILE",
+        "VIRTUAL_ENV",
+        "PYTHONPATH",
+    }
 )
 
 

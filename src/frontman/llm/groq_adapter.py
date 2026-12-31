@@ -103,9 +103,7 @@ class GroqAdapter:
         if isinstance(exc, groq.APITimeoutError):
             return LLMTimeoutError("Groq request timed out.", provider=self.provider_name)
         if isinstance(exc, groq.APIConnectionError):
-            return LLMConnectionError(
-                "Failed to connect to Groq API.", provider=self.provider_name
-            )
+            return LLMConnectionError("Failed to connect to Groq API.", provider=self.provider_name)
         if isinstance(exc, groq.BadRequestError):
             return LLMInvalidRequestError(
                 "Invalid request sent to Groq API.", provider=self.provider_name

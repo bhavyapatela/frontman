@@ -37,7 +37,10 @@ class ImplementerAgent:
                 messages=[
                     LLMMessage(
                         role=MessageRole.SYSTEM,
-                        content="You are FRONTMAN Implementer. Return JSON matching _ImplementerPayload.",
+                        content=(
+                            "You are FRONTMAN Implementer. "
+                            "Return JSON matching _ImplementerPayload."
+                        ),
                     ),
                     LLMMessage(role=MessageRole.USER, content=prompt),
                 ],

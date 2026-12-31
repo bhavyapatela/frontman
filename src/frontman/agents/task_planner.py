@@ -48,7 +48,9 @@ class TaskPlannerAgent:
                 messages=[
                     LLMMessage(
                         role=MessageRole.SYSTEM,
-                        content="You are FRONTMAN TaskPlanner. Return JSON matching _TaskPlanPayload.",
+                        content=(
+                            "You are FRONTMAN TaskPlanner. Return JSON matching _TaskPlanPayload."
+                        ),
                     ),
                     LLMMessage(role=MessageRole.USER, content=prompt),
                 ],

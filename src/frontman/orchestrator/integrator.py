@@ -59,9 +59,7 @@ class IntegrationCoordinator:
                     message=f"Failed to prepare integration worktree: {add_proc.stderr.strip()}",
                 )
 
-        merge_proc = self._run_git(
-            integ_wt, ["merge", "--no-ff", "--no-edit", task_branch]
-        )
+        merge_proc = self._run_git(integ_wt, ["merge", "--no-ff", "--no-edit", task_branch])
         if merge_proc.returncode != 0:
             self._run_git(integ_wt, ["merge", "--abort"])
             return IntegrationResult(
@@ -106,9 +104,7 @@ class IntegrationCoordinator:
                 message=f"Failed to checkout {main_branch}: {checkout_proc.stderr.strip()}",
             )
 
-        merge_proc = self._run_git(
-            repo_root, ["merge", "--no-ff", "--no-edit", integration_branch]
-        )
+        merge_proc = self._run_git(repo_root, ["merge", "--no-ff", "--no-edit", integration_branch])
         if merge_proc.returncode != 0:
             self._run_git(repo_root, ["merge", "--abort"])
             return IntegrationResult(

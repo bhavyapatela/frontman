@@ -86,17 +86,13 @@ class WorkspaceManager:
         target.write_text(content, encoding="utf-8")
         return target
 
-    def list_dir(
-        self, workspace_root: Path, relative_path: str | Path = "."
-    ) -> list[Path]:
+    def list_dir(self, workspace_root: Path, relative_path: str | Path = ".") -> list[Path]:
         target = self.resolve_path(workspace_root, relative_path)
         if not target.is_dir():
             raise WorkspaceNotFoundError(f"Directory not found: {relative_path}")
         root = self.validate_workspace(workspace_root)
         return sorted(
-            p.relative_to(root)
-            for p in target.iterdir()
-            if p.name not in self._protected_paths
+            p.relative_to(root) for p in target.iterdir() if p.name not in self._protected_paths
         )
 
     def get_metadata(self, workspace_root: Path) -> WorkspaceMetadata:

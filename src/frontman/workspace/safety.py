@@ -15,7 +15,9 @@ class SafetyEvaluation(BaseModel):
     category: str
 
 
-_ALLOWED_GIT_SUBCOMMANDS = frozenset({"status", "diff", "add", "commit", "log", "rev-parse", "branch"})
+_ALLOWED_GIT_SUBCOMMANDS = frozenset(
+    {"status", "diff", "add", "commit", "log", "rev-parse", "branch"}
+)
 _APPROVAL_GIT_SUBCOMMANDS = frozenset({"merge", "checkout", "switch"})
 _DENIED_GIT_SUBCOMMANDS = frozenset({"push", "reset", "clean", "rebase"})
 _ALLOWED_BINARIES = frozenset({"pytest", "ruff", "mypy", "python", "python3"})

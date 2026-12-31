@@ -11,9 +11,7 @@ class LLMAuthError(LLMProviderError):
 
 
 class LLMRateLimitError(LLMProviderError):
-    def __init__(
-        self, message: str, *, provider: str, retry_after: float | None = None
-    ) -> None:
+    def __init__(self, message: str, *, provider: str, retry_after: float | None = None) -> None:
         super().__init__(message, provider=provider, retryable=True)
         self.retry_after = retry_after
 

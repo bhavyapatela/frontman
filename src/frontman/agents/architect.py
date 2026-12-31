@@ -39,7 +39,9 @@ class ArchitectAgent:
                 messages=[
                     LLMMessage(
                         role=MessageRole.SYSTEM,
-                        content="You are FRONTMAN Architect. Return JSON matching _ArchitectPayload.",
+                        content=(
+                            "You are FRONTMAN Architect. Return JSON matching _ArchitectPayload."
+                        ),
                     ),
                     LLMMessage(role=MessageRole.USER, content=prompt),
                 ],
