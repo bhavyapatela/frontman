@@ -1,6 +1,7 @@
 from datetime import datetime
+from decimal import Decimal
 from enum import StrEnum
-from typing import Any
+from typing import Any, Literal
 from uuid import UUID, uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -9,8 +10,11 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 class AgentRole(StrEnum):
     PLANNER = "planner"
     ARCHITECT = "architect"
+    TASK_PLANNER = "task_planner"
     IMPLEMENTER = "implementer"
     VERIFIER = "verifier"
+    SECURITY_REVIEWER = "security_reviewer"
+    DELIVERY_COORDINATOR = "delivery_coordinator"
 
 
 class AgentStatus(StrEnum):
@@ -27,6 +31,7 @@ class ArtifactType(StrEnum):
     TASK_PLAN = "task_plan"
     IMPLEMENTATION = "implementation"
     VERIFICATION_EVIDENCE = "verification_evidence"
+    DELIVERY_REPORT = "delivery_report"
 
 
 class ErrorCategory(StrEnum):
@@ -86,6 +91,8 @@ class AgentContext(BaseModel):
     task_id: UUID | None = None
     artifact_refs: list[ArtifactReference] = Field(default_factory=list)
     scoped_files: list[str] = Field(default_factory=list)
+    file_snippets: dict[str, str] = Field(default_factory=dict)
+    blocked_files: list[str] = Field(default_factory=list)
     provenance: str | None = None
 
 
@@ -103,6 +110,7 @@ class AgentOutput(BaseModel):
 class PlannerInput(AgentInput):
     raw_idea: str = Field(min_length=1)
     feedback: str | None = None
+    require_clarification: bool = False
 
 
 class PlannerOutput(AgentOutput):
@@ -111,6 +119,7 @@ class PlannerOutput(AgentOutput):
     missing_information: list[str] = Field(default_factory=list)
     assumptions: list[str] = Field(default_factory=list)
     risks: list[str] = Field(default_factory=list)
+    spec_summary: str = ""
 
 
 class ArchitectInput(AgentInput):
@@ -126,6 +135,28 @@ class ArchitectOutput(AgentOutput):
     architectural_risks: list[str] = Field(default_factory=list)
 
 
+class TaskDraft(BaseModel):
+    key: str = Field(min_length=1)
+    title: str = Field(min_length=1)
+    description: str = Field(min_length=1)
+    acceptance_criteria: str = Field(min_length=1)
+    depends_on: list[str] = Field(default_factory=list)
+
+
+class TaskPlannerInput(AgentInput):
+    feedback: str | None = None
+
+
+class TaskPlannerOutput(AgentOutput):
+    tasks: list[TaskDraft] = Field(default_factory=list)
+
+
+class FileEdit(BaseModel):
+    path: str = Field(min_length=1)
+    content: str = ""
+    action: Literal["create", "update", "delete"]
+
+
 class ImplementerInput(AgentInput):
     task_id: UUID
     worktree_path: str = Field(min_length=1)
@@ -136,6 +167,8 @@ class ImplementerOutput(AgentOutput):
     changed_files: list[str] = Field(default_factory=list)
     summary: str = ""
     blockers: list[str] = Field(default_factory=list)
+    applied_edits: list[FileEdit] = Field(default_factory=list)
+    commit_sha: str | None = None
 
 
 class VerificationFinding(BaseModel):
@@ -167,3 +200,39 @@ class VerifierOutput(AgentOutput):
             if self.failed_checks:
                 raise ValueError("PASS decision cannot have failed_checks.")
         return self
+
+
+class SecurityReviewInput(AgentInput):
+    worktree_path: str = Field(min_length=1)
+    changed_files: list[str] = Field(default_factory=list)
+
+
+class SecurityReviewOutput(AgentOutput):
+    decision: VerificationDecision
+    findings: list[VerificationFinding] = Field(default_factory=list)
+
+
+class DeliveryReportInput(AgentInput):
+    project_name: str = ""
+    raw_idea: str = ""
+    artifacts: list[ArtifactReference] = Field(default_factory=list)
+    task_results: list[dict[str, Any]] = Field(default_factory=list)
+    total_tasks: int = Field(default=0, ge=0)
+    completed_tasks: int = Field(default=0, ge=0)
+    verification_evidence: list[ArtifactReference] = Field(default_factory=list)
+    verification_decision: VerificationDecision | None = None
+    security_review: SecurityReviewOutput | None = None
+    total_tokens: int = Field(default=0, ge=0)
+    estimated_cost_usd: Decimal = Field(default=Decimal("0"), ge=0)
+
+
+class DeliveryReportOutput(AgentOutput):
+    summary: str = ""
+    highlights: list[str] = Field(default_factory=list)
+    recommendations: list[str] = Field(default_factory=list)
+    release_ready: bool = False
+    artifact_refs: list[ArtifactReference] = Field(default_factory=list)
+    total_tasks: int = Field(default=0, ge=0)
+    completed_tasks: int = Field(default=0, ge=0)
+    total_tokens: int = Field(default=0, ge=0)
+    estimated_cost_usd: Decimal = Field(default=Decimal("0"), ge=0)
