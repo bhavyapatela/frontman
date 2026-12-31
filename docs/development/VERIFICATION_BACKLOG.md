@@ -1,5 +1,25 @@
 # FRONTMAN — Verification Backlog
 
+## Documentation and current evidence update
+
+The documentation now distinguishes implemented API/dashboard behavior from remaining capability gaps. The setup instructions, CLI commands, local HTTP routes, loopback security boundary, usage-window limitations, and database-test isolation requirements are documented in the root README and linked references.
+
+Latest captured Python evidence from the 2026-12-31 work session:
+
+| Check | Result |
+| :--- | :--- |
+| `ruff check src tests` | Passed |
+| `ruff format --check src tests` | Passed: 83 files formatted |
+| API module bytecode compilation | Passed |
+| Focused CLI/API contract tests | 20 passed, 1 skipped because FastAPI is unavailable |
+| Persisted usage query test | 1 passed |
+| API route runtime | Unverified; optional web dependencies could not be installed because package-index DNS failed |
+| Frontend typecheck/build | Unverified; npm dependencies were unavailable |
+| PostgreSQL migrations/integration | Unverified; no isolated `TEST_DATABASE_URL` was available |
+| mypy | Not run |
+
+The earlier broader focused run recorded below remains relevant: 32 passed, 2 skipped, with the scheduler high-risk escalation regression failing. Do not interpret successful static or focused checks as a passing full suite.
+
 ## 2026-12-31 Sprint Execution Update
 
 The configured `.venv` Python launchers remain unusable, but the PostgreSQL 18 pgAdmin Python 3.13 interpreter successfully ran project tests after adding the existing `.venv\Lib\site-packages`, `src`, and repository paths to `sys.path`. No environment was replaced.
