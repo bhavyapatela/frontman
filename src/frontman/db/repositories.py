@@ -632,6 +632,29 @@ class WorkflowCheckpointRepository:
         )
         return list(session.scalars(stmt))
 
+    def list_for_project(
+        self,
+        session: Session,
+        project_id: uuid.UUID,
+        *,
+        run_id: uuid.UUID | None = None,
+        limit: int = 100,
+    ) -> list[WorkflowCheckpoint]:
+        if limit < 1:
+            raise ValidationError(
+                "limit must be >= 1.",
+                code="INVALID_LIMIT",
+                context={"limit": limit},
+            )
+        stmt = select(WorkflowCheckpoint).where(WorkflowCheckpoint.project_id == project_id)
+        if run_id is not None:
+            stmt = stmt.where(WorkflowCheckpoint.run_id == run_id)
+        stmt = stmt.order_by(
+            WorkflowCheckpoint.created_at.asc(),
+            WorkflowCheckpoint.step_index.asc(),
+        ).limit(limit)
+        return list(session.scalars(stmt))
+
 
 class DeliveryReportRepository:
     def create(
