@@ -41,12 +41,21 @@ _UNSAFE_CALL_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("exec_call", re.compile(r"\bexec\s*\(")),
     ("pickle_loads", re.compile(r"\bpickle\.loads\s*\(")),
     ("os_system", re.compile(r"\bos\.system\s*\(")),
+    ("yaml_unsafe_load", re.compile(r"\byaml\.unsafe_load\s*\(")),
 )
 
 _PATH_TRAVERSAL_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("parent_dir_traversal", re.compile(r"""(?:^|["'\s/\\])\.\.[/\\]""")),
     ("dotenv_reference", re.compile(r"""(?:^|["'\s/\\])\.env(?:\.[A-Za-z0-9_.-]+)?\b""")),
+    (
+        "unc_path",
+        re.compile(
+            r"""(?:^|["'\s=,(])(?:\\{2,}[A-Za-z0-9._-]+\\+[A-Za-z0-9._$-]+|//[A-Za-z0-9._-]+/[A-Za-z0-9._$-]+)"""
+        ),
+    ),
 )
+
+_UNC_PATH_RE = _PATH_TRAVERSAL_PATTERNS[2][1]
 
 _YAML_LOAD_RE = re.compile(r"\byaml\.load\s*\(([^)]*)\)", re.DOTALL)
 
@@ -111,6 +120,16 @@ class SecurityReviewerAgent(BaseAgent):
                 event_type="prompt_injection",
                 severity="high",
                 message=f"Prompt injection marker detected in instructions: {marker}",
+                location="instructions",
+            )
+
+        if _UNC_PATH_RE.search(agent_input.instructions):
+            self._record_finding(
+                findings,
+                agent_input=agent_input,
+                event_type="path_escape",
+                severity="high",
+                message="Potential path traversal or secret reference (unc_path).",
                 location="instructions",
             )
 
