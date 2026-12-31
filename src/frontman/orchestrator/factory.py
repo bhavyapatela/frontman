@@ -14,6 +14,13 @@ from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session, sessionmaker
 
 from frontman.agents.architect import ArchitectAgent
+from frontman.agents.contracts import (
+    AgentContext,
+    ArtifactReference,
+    ArtifactType,
+    DeliveryReportInput,
+    VerificationDecision,
+)
 from frontman.agents.delivery_coordinator import DeliveryCoordinatorAgent
 from frontman.agents.implementer import ImplementerAgent
 from frontman.agents.planner import PlannerAgent
@@ -41,12 +48,12 @@ from frontman.llm.cost import CostEstimator
 from frontman.llm.groq_adapter import GroqAdapter
 from frontman.llm.mock_provider import DeterministicMockProvider
 from frontman.llm.provider import LLMProvider
-from frontman.orchestrator.approvals import ApprovalManager, GateType
+from frontman.orchestrator.approvals import ApprovalError, ApprovalManager, GateType
 from frontman.orchestrator.artifacts import ArtifactService
 from frontman.orchestrator.claiming import transition_task_status
 from frontman.orchestrator.graph import PAUSABLE_GATES, TERMINAL_STAGES
 from frontman.orchestrator.integrator import IntegrationCoordinator, IntegrationResult
-from frontman.orchestrator.recovery import RecoveryManager
+from frontman.orchestrator.recovery import RecoveryManager, RecoveryPlan
 from frontman.orchestrator.scheduler import TaskScheduler
 from frontman.orchestrator.state import (
     WorkflowStage,
@@ -891,3 +898,201 @@ class FactoryOrchestrator:
                 )
                 for entry in exec_logs
             ]
+
+    def recover_project(self, project_id: uuid.UUID) -> RecoveryPlan:
+        with self._session() as session:
+            project = self._require_project(session, project_id)
+            return self._recovery_manager.recover_project(
+                session,
+                project_id=project_id,
+                repo_root=Path(project.repo_path),
+            )
+
+    async def deliver_project(self, project_id: uuid.UUID) -> DeliveryOutcome:
+        with self._session() as session:
+            project = self._require_project(session, project_id)
+            repo_path = Path(project.repo_path)
+            project_name = project.name
+            run = self._run_repo.get_latest_for_project(session, project_id)
+            run_id = run.id if run is not None else None
+            raw_idea = run.raw_idea if run is not None else ""
+
+            delivery_gates = [
+                g
+                for g in self._gate_repo.list_for_project(session, project_id)
+                if g.gate_type == GateType.FINAL_DELIVERY.value
+            ]
+            approved_gates = [g for g in delivery_gates if g.status == "approved"]
+            if not approved_gates:
+                if delivery_gates:
+                    self._approval_manager.require_approved_gate(
+                        session,
+                        delivery_gates[-1].id,
+                        expected_gate_type=GateType.FINAL_DELIVERY,
+                    )
+                raise ApprovalError(
+                    "Final delivery gate has not been created or approved.",
+                    code="GATE_NOT_APPROVED",
+                    context={"project_id": str(project_id)},
+                )
+            approved_gate = approved_gates[-1]
+            approved_at = approved_gate.resolved_at or self._utcnow()
+
+            integ_res = self._integrator.deliver_to_main(
+                repo_path,
+                delivery_approved=True,
+                session=session,
+                gate_id=approved_gate.id,
+                project_id=project_id,
+            )
+            if not integ_res.merged:
+                return DeliveryOutcome(
+                    project_id=project_id,
+                    delivered=False,
+                    summary=integ_res.message,
+                    integration_result=integ_res,
+                )
+
+            self._integrator.cleanup_merged_worktrees(repo_path)
+
+            tasks = self._task_repo.list_for_project(session, project_id)
+            total_tasks = len(tasks)
+            completed_tasks = sum(1 for t in tasks if t.status == "completed")
+            task_results = [
+                {"task_id": str(t.id), "title": t.title, "status": t.status} for t in tasks
+            ]
+            artifacts = self._artifact_repo.list_for_project(session, project_id)
+            artifact_refs = [
+                ArtifactReference(
+                    artifact_id=a.id,
+                    artifact_type=ArtifactType(a.type),
+                    version=a.version,
+                    checksum=a.checksum,
+                )
+                for a in artifacts
+                if a.type in {t.value for t in ArtifactType}
+            ]
+            verification_refs = [
+                ref
+                for ref in artifact_refs
+                if ref.artifact_type == ArtifactType.VERIFICATION_EVIDENCE
+            ]
+            total_tokens, cost_usd = self._token_usage_repo.sum_tokens_and_cost(session, project_id)
+            state_snapshot = (
+                self._load_workflow_state(session, project_id)
+                if run is not None
+                else WorkflowState(project_id=project_id, raw_idea=raw_idea)
+            )
+
+        delivery_input = DeliveryReportInput(
+            context=AgentContext(
+                project_id=project_id,
+                artifact_refs=artifact_refs,
+                provenance="factory:deliver_project",
+            ),
+            instructions="Generate the final project delivery report.",
+            project_name=project_name,
+            raw_idea=raw_idea,
+            artifacts=artifact_refs,
+            task_results=task_results,
+            total_tasks=total_tasks,
+            completed_tasks=completed_tasks,
+            verification_evidence=verification_refs,
+            verification_decision=(
+                VerificationDecision.PASS if completed_tasks == total_tasks else None
+            ),
+            total_tokens=total_tokens,
+            estimated_cost_usd=cost_usd,
+        )
+        report_out = await self._delivery_coordinator.run(delivery_input)
+
+        report_payload: dict[str, Any] = {
+            "project_id": str(project_id),
+            "project_name": project_name,
+            "run_id": str(run_id) if run_id is not None else None,
+            "summary": report_out.summary,
+            "highlights": list(report_out.highlights),
+            "recommendations": list(report_out.recommendations),
+            "release_ready": report_out.release_ready,
+            "total_tasks": total_tasks,
+            "completed_tasks": completed_tasks,
+            "total_tokens": total_tokens,
+            "estimated_cost_usd": str(cost_usd),
+            "commit_sha": integ_res.commit_sha,
+            "artifact_ids": [str(ref.artifact_id) for ref in artifact_refs],
+        }
+        checksum = self._compute_report_checksum(report_payload)
+
+        with self._session() as session:
+            delivery_artifact = self._artifact_service.create_artifact(
+                session,
+                project_id=project_id,
+                artifact_type=ArtifactType.DELIVERY_REPORT,
+                content=json.dumps(report_payload, indent=2, sort_keys=True),
+                is_approved=True,
+            )
+            delivery_record = self._delivery_repo.create(
+                session,
+                project_id=project_id,
+                run_id=run_id,
+                artifact_id=delivery_artifact.id,
+                summary=report_out.summary,
+                total_tasks=total_tasks,
+                completed_tasks=completed_tasks,
+                total_tokens=total_tokens,
+                estimated_cost_usd=cost_usd,
+                report_payload=report_payload,
+                checksum=checksum,
+                approved_at=approved_at,
+            )
+            state_snapshot.stage = WorkflowStage.DELIVERED
+            state_snapshot.pending_gate_id = None
+            state_snapshot.delivery_report_id = delivery_record.id
+            state_snapshot.artifact_ids[ArtifactType.DELIVERY_REPORT.value] = delivery_artifact.id
+
+            if run_id is not None:
+                self._run_repo.update_state(
+                    session,
+                    run_id,
+                    current_stage=WorkflowStage.DELIVERED.value,
+                    status="completed",
+                    clear_pending_gate=True,
+                    completed_at=self._utcnow(),
+                )
+                step_idx = self._checkpoint_repo.get_next_step_index(session, run_id)
+                cp_payload = state_snapshot.to_checkpoint_payload()
+                self._checkpoint_repo.create(
+                    session,
+                    run_id=run_id,
+                    project_id=project_id,
+                    step_index=step_idx,
+                    stage=WorkflowStage.DELIVERED.value,
+                    state_payload=cp_payload,
+                    checksum=compute_checkpoint_checksum(cp_payload),
+                )
+            self._project_repo.update_stage(session, project_id, WorkflowStage.DELIVERED.value)
+            self._log_repo.append(
+                session,
+                project_id=project_id,
+                agent_role="delivery_coordinator",
+                action="project_delivered",
+                status="completed",
+                details={
+                    "delivery_report_id": str(delivery_record.id),
+                    "artifact_id": str(delivery_artifact.id),
+                    "commit_sha": integ_res.commit_sha,
+                },
+            )
+
+        return DeliveryOutcome(
+            project_id=project_id,
+            delivered=True,
+            delivery_report_id=delivery_record.id,
+            artifact_id=delivery_artifact.id,
+            summary=report_out.summary,
+            total_tasks=total_tasks,
+            completed_tasks=completed_tasks,
+            total_tokens=total_tokens,
+            estimated_cost_usd=cost_usd,
+            integration_result=integ_res,
+        )
