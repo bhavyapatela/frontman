@@ -50,9 +50,43 @@ class WorkspaceManager:
 
     def resolve_path(self, workspace_root: Path, relative_path: str | Path) -> Path:
         root = self.validate_workspace(workspace_root)
+        raw_path = str(relative_path)
+        if "\x00" in raw_path:
+            raise WorkspaceBoundaryError("Null byte in path is not permitted.")
+
         candidate = Path(relative_path)
-        if candidate.is_absolute():
+        if candidate.is_absolute() or candidate.drive or candidate.anchor:
             raise WorkspaceBoundaryError("Absolute paths are not permitted.")
+
+        current = root
+        for part in candidate.parts:
+            if part in ("", "."):
+                continue
+            if part == "..":
+                current = current.parent
+                try:
+                    current.relative_to(root)
+                except ValueError as exc:
+                    raise WorkspaceBoundaryError("Path escapes workspace boundary.") from exc
+                continue
+
+            next_path = current / part
+            if next_path.is_symlink():
+                try:
+                    resolved_link = next_path.resolve(strict=True)
+                    resolved_link.relative_to(root)
+                except (OSError, ValueError) as exc:
+                    raise WorkspaceBoundaryError("Symlink escapes workspace boundary.") from exc
+                current = resolved_link
+            elif next_path.exists():
+                try:
+                    resolved_existing = next_path.resolve(strict=True)
+                    resolved_existing.relative_to(root)
+                except (OSError, ValueError) as exc:
+                    raise WorkspaceBoundaryError("Path escapes workspace boundary.") from exc
+                current = resolved_existing
+            else:
+                current = next_path
 
         resolved = (root / candidate).resolve(strict=False)
         try:
