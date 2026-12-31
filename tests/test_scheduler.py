@@ -2,6 +2,7 @@ import subprocess
 import uuid
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
@@ -54,7 +55,22 @@ class _ClaimingSessionHarness:
                 obj.id = uuid.uuid4()
             self.logs.append(obj)
 
-    def _scalars(self, stmt: object) -> list[Task]:
+    def _scalars(self, stmt: object) -> list[Any]:
+        column_descriptions = getattr(stmt, "column_descriptions", None) or []
+        entities = [desc.get("entity") for desc in column_descriptions if isinstance(desc, dict)]
+        if ApprovalGate in entities:
+            gates = list(getattr(self, "gates", {}).values())
+            compiled = stmt.compile() if hasattr(stmt, "compile") else None
+            params = dict(compiled.params) if compiled is not None else {}
+            uuids = [v for v in params.values() if isinstance(v, uuid.UUID)]
+            if uuids:
+                pid = uuids[0]
+                gates = [g for g in gates if g.project_id == pid]
+            status_vals = [v for k, v in params.items() if "status" in k and isinstance(v, str)]
+            if status_vals:
+                gates = [g for g in gates if g.status == status_vals[0]]
+            return gates
+
         lock_options = getattr(stmt, "_for_update_arg", None)
         if lock_options is not None and lock_options.skip_locked:
             ready: list[Task] = []
@@ -510,3 +526,4 @@ async def test_scheduler_retries_and_propagates_upstream_failure(tmp_path: Path)
     assert t_downstream.status == "blocked"
     assert t_fail.id in outcome.failed_task_ids
     assert t_downstream.id in outcome.blocked_task_ids
+
