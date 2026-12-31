@@ -1,12 +1,18 @@
 import subprocess
 import uuid
+from collections.abc import Iterator
 from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
 import pytest
+from alembic import command
+from alembic.config import Config
+from sqlalchemy import Engine
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session, sessionmaker
+from tests.test_db import resolve_test_database_url
 
 from frontman.agents.contracts import ArtifactType, FileEdit
 from frontman.agents.implementer import _ImplementerPayload
@@ -24,8 +30,20 @@ from frontman.db.models import (
     WorkflowCheckpoint,
     WorkflowRun,
 )
+from frontman.db.repositories import (
+    DeliveryReportRepository,
+    ProjectRepository,
+    TaskRepository,
+)
+from frontman.db.session import (
+    check_db_connection,
+    create_db_engine,
+    create_session_factory,
+    session_scope,
+)
 from frontman.llm.mock_provider import DeterministicMockProvider
 from frontman.orchestrator.approvals import ApprovalError
+from frontman.orchestrator.claiming import claim_next_tasks
 from frontman.orchestrator.factory import FactoryOrchestrator
 from frontman.orchestrator.state import WorkflowStage
 from frontman.verification import VerificationRunner
@@ -591,3 +609,110 @@ async def test_factory_crash_recovery_and_tampered_checkpoint(tmp_path: Path) ->
     with pytest.raises(RecoveryError) as exc_run:
         await factory.run_project(proj.id)
     assert exc_run.value.code == "CHECKPOINT_CHECKSUM_MISMATCH"
+
+
+@pytest.fixture(scope="module")
+def pg_engine() -> Iterator[Engine]:
+    try:
+        url = resolve_test_database_url()
+    except RuntimeError as exc:
+        pytest.fail(str(exc))
+    engine = create_db_engine(url)
+    try:
+        check_db_connection(engine)
+    except OperationalError:
+        engine.dispose()
+        pytest.skip("PostgreSQL is not reachable from this environment")
+    yield engine
+    engine.dispose()
+
+
+@pytest.fixture(scope="module")
+def pg_session_factory(pg_engine: Engine) -> Iterator[sessionmaker[Session]]:
+    url = resolve_test_database_url()
+    cfg = Config("alembic.ini")
+    cfg.set_main_option("sqlalchemy.url", url.get_secret_value())
+    command.upgrade(cfg, "head")
+    yield create_session_factory(pg_engine)
+    command.downgrade(cfg, "base")
+    command.upgrade(cfg, "head")
+
+
+@pytest.mark.asyncio
+async def test_postgresql_factory_e2e_and_skip_locked_claiming(
+    pg_session_factory: sessionmaker[Session],
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "pg_repo"
+    repo.mkdir()
+    _init_repo(repo)
+
+    # Verify concurrent FOR UPDATE SKIP LOCKED claiming across two independent DB sessions
+    with session_scope(pg_session_factory) as s_seed:
+        proj_rec = ProjectRepository().create(s_seed, name="skip-locked", repo_path=str(repo))
+        t1 = TaskRepository().create(s_seed, proj_rec.id, "T1", "D1", "AC1")
+        t2 = TaskRepository().create(s_seed, proj_rec.id, "T2", "D2", "AC2")
+        pid = proj_rec.id
+
+    s_a = pg_session_factory()
+    s_b = pg_session_factory()
+    try:
+        claimed_a = claim_next_tasks(s_a, project_id=pid, worker_id="worker-a", limit=1)
+        claimed_b = claim_next_tasks(s_b, project_id=pid, worker_id="worker-b", limit=1)
+        assert len(claimed_a) == 1
+        assert len(claimed_b) == 1
+        assert {claimed_a[0].id, claimed_b[0].id} == {t1.id, t2.id}
+        s_a.commit()
+        s_b.commit()
+    finally:
+        s_a.close()
+        s_b.close()
+
+    # Run full FactoryOrchestrator E2E against isolated PostgreSQL TEST_DATABASE_URL
+    provider = DeterministicMockProvider()
+    provider.enqueue_for_schema(
+        "_ImplementerPayload",
+        _ImplementerPayload(
+            changed_files=["src/pg_mod.py"],
+            summary="Create pg_mod",
+            blockers=[],
+            file_edits=[FileEdit(path="src/pg_mod.py", content="OK = True\n", action="create")],
+        ),
+        _ImplementerPayload(
+            changed_files=["src/pg_app.py"],
+            summary="Create pg_app",
+            blockers=[],
+            file_edits=[FileEdit(path="src/pg_app.py", content="RUN = True\n", action="create")],
+        ),
+    )
+
+    factory = FactoryOrchestrator.for_testing(
+        session_factory=pg_session_factory,
+        llm_provider=provider,
+        verification_runner=VerificationRunner(command_runner=_PassRunner()),  # type: ignore[arg-type]
+        use_budget_store=True,
+    )
+    project = factory.create_project("pg-e2e", repo, token_budget=200_000)
+
+    p1 = await factory.submit_idea(project.id, "Build PostgreSQL verified API")
+    assert p1.pending_gate_id is not None
+    factory.resolve_approval(p1.pending_gate_id, approved=True)
+
+    p2 = await factory.run_project(project.id)
+    assert p2.pending_gate_id is not None
+    factory.resolve_approval(p2.pending_gate_id, approved=True)
+
+    p3 = await factory.run_project(project.id, max_concurrency=2)
+    assert p3.stage == WorkflowStage.GATE_DELIVERY
+    assert p3.pending_gate_id is not None
+    factory.resolve_approval(p3.pending_gate_id, approved=True)
+
+    outcome = await factory.deliver_project(project.id)
+    assert outcome.delivered is True
+    assert outcome.delivery_report_id is not None
+
+    with session_scope(pg_session_factory) as s_check:
+        report = DeliveryReportRepository().get_latest_for_project(s_check, project.id)
+        assert report is not None
+        assert report.id == outcome.delivery_report_id
+        assert report.checksum.startswith("sha256:")
