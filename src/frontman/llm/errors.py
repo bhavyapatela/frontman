@@ -37,5 +37,12 @@ class LLMServerError(LLMProviderError):
 
 
 class LLMInvalidResponseError(LLMProviderError):
-    def __init__(self, message: str, *, provider: str) -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        provider: str,
+        raw_content: str | None = None,
+    ) -> None:
         super().__init__(message, provider=provider, retryable=False)
+        self.raw_content = raw_content
