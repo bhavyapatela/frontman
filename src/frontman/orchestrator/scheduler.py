@@ -1,5 +1,6 @@
 import asyncio
 import json
+import subprocess
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
@@ -16,6 +17,7 @@ from frontman.agents.contracts import (
     ArtifactType,
     ImplementerInput,
     ImplementerOutput,
+    SecurityReviewInput,
     VerificationDecision,
     VerifierInput,
     VerifierOutput,
@@ -321,3 +323,75 @@ class TaskScheduler:
                     is_approved=verify_out.decision == VerificationDecision.PASS,
                 )
         return verify_out, None
+
+    @staticmethod
+    def _discover_changed_files(worktree_path: Path, base_branch: str) -> list[str]:
+        proc = subprocess.run(
+            ["git", "diff", "--name-only", f"{base_branch}..HEAD"],
+            cwd=str(worktree_path),
+            capture_output=True,
+            text=True,
+            shell=False,
+            check=False,
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            return [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+        status_proc = subprocess.run(
+            ["git", "status", "--porcelain"],
+            cwd=str(worktree_path),
+            capture_output=True,
+            text=True,
+            shell=False,
+            check=False,
+        )
+        if status_proc.returncode == 0 and status_proc.stdout.strip():
+            files: list[str] = []
+            for line in status_proc.stdout.splitlines():
+                if len(line) > 3:
+                    files.append(line[3:].strip())
+            return files
+        return []
+
+    async def _run_security_review(
+        self,
+        task: _TaskSnapshot,
+        wt_info: WorktreeInfo,
+        context: AgentContext,
+        *,
+        changed_files: list[str],
+        integration_branch: str,
+        high_risk_approved: bool,
+    ) -> _TaskStepResult | None:
+        files_to_scan = list(changed_files)
+        if not files_to_scan:
+            files_to_scan = await asyncio.to_thread(
+                self._discover_changed_files,
+                wt_info.path,
+                integration_branch,
+            )
+
+        sec_out = await self._security_reviewer.run(
+            SecurityReviewInput(
+                context=context,
+                instructions=f"Security review for task '{task.title}': {task.description}",
+                worktree_path=str(wt_info.path),
+                changed_files=files_to_scan,
+            )
+        )
+        high_or_critical = [
+            f for f in sec_out.findings if f.severity.lower() in {"critical", "high"}
+        ]
+        if sec_out.decision != VerificationDecision.PASS or high_or_critical:
+            reason = (
+                "; ".join(f.message for f in (high_or_critical or sec_out.findings))
+                or "Security reviewer reported blocking findings."
+            )
+            if not high_risk_approved:
+                gate_id = self._escalate_high_risk(task, reason=reason)
+                return _TaskStepResult(
+                    task_id=task.id,
+                    final_status="blocked",
+                    high_risk_gate_id=gate_id,
+                    high_risk_reason=reason,
+                )
+        return None
