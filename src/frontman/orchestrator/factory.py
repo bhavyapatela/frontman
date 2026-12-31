@@ -5,6 +5,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from decimal import Decimal
+from pathlib import Path
 from types import TracebackType
 from typing import Any
 
@@ -19,6 +20,8 @@ from frontman.agents.security_reviewer import SecurityReviewerAgent
 from frontman.agents.task_planner import TaskPlannerAgent
 from frontman.agents.verifier import VerifierAgent
 from frontman.core.config import Settings, load_settings
+from frontman.core.errors import DatabaseError
+from frontman.db.models import ApprovalGate, Artifact, Project, Task
 from frontman.db.repositories import (
     ApprovalGateRepository,
     ArtifactRepository,
@@ -418,3 +421,122 @@ class FactoryOrchestrator:
     @staticmethod
     def _utcnow() -> datetime:
         return datetime.now(UTC)
+
+    def _to_project_summary(self, project: Project) -> ProjectSummary:
+        now = self._utcnow()
+        return ProjectSummary(
+            id=project.id,
+            name=project.name,
+            repo_path=project.repo_path,
+            lifecycle_stage=project.lifecycle_stage,
+            token_budget=project.token_budget,
+            created_at=project.created_at or now,
+            updated_at=project.updated_at or now,
+        )
+
+    def _to_gate_summary(self, gate: ApprovalGate) -> GateSummary:
+        return GateSummary(
+            id=gate.id,
+            project_id=gate.project_id,
+            task_id=gate.task_id,
+            gate_type=gate.gate_type,
+            status=gate.status,
+            feedback=gate.feedback,
+            resolved_at=gate.resolved_at,
+            created_at=gate.created_at or self._utcnow(),
+        )
+
+    def _to_task_summary(self, task: Task) -> TaskSummary:
+        return TaskSummary(
+            id=task.id,
+            project_id=task.project_id,
+            title=task.title,
+            status=task.status,
+            branch_name=task.branch_name,
+            worktree_path=task.worktree_path,
+            retry_count=task.retry_count,
+            depends_on=[dep.id for dep in task.dependencies],
+        )
+
+    def _to_artifact_summary(
+        self,
+        artifact: Artifact,
+        *,
+        verify_checksum: bool = False,
+    ) -> ArtifactSummary:
+        integrity = self._artifact_service.verify_integrity(artifact) if verify_checksum else None
+        return ArtifactSummary(
+            id=artifact.id,
+            project_id=artifact.project_id,
+            type=artifact.type,
+            version=artifact.version,
+            checksum=artifact.checksum,
+            is_approved=artifact.is_approved,
+            integrity_valid=integrity,
+            created_at=artifact.created_at or self._utcnow(),
+        )
+
+    def _require_project(self, session: Session, project_id: uuid.UUID) -> Project:
+        project = self._project_repo.get(session, project_id)
+        if project is None:
+            raise DatabaseError(
+                f"Project {project_id} not found.",
+                code="PROJECT_NOT_FOUND",
+                recoverable=False,
+                context={"project_id": str(project_id)},
+            )
+        return project
+
+    def create_project(
+        self,
+        name: str,
+        repo_path: str | Path,
+        token_budget: int | None = None,
+    ) -> ProjectSummary:
+        effective_budget = (
+            token_budget
+            if token_budget is not None
+            else (self._settings.default_token_budget if self._settings is not None else 100_000)
+        )
+        with self._session() as session:
+            project = self._project_repo.create(
+                session,
+                name=name,
+                repo_path=str(Path(repo_path).resolve()),
+                lifecycle_stage=WorkflowStage.INIT.value,
+                token_budget=effective_budget,
+            )
+            return self._to_project_summary(project)
+
+    def list_projects(self) -> list[ProjectSummary]:
+        with self._session() as session:
+            return [self._to_project_summary(p) for p in self._project_repo.list_all(session)]
+
+    def inspect_project(self, project_id: uuid.UUID) -> ProjectInspection:
+        with self._session() as session:
+            project = self._require_project(session, project_id)
+            run = self._run_repo.get_latest_for_project(session, project_id)
+            tasks = self._task_repo.list_for_project(session, project_id)
+            artifacts = self._artifact_repo.list_for_project(session, project_id)
+            pending_gates = self._gate_repo.list_pending(session, project_id)
+            total_tokens, cost_usd = self._token_usage_repo.sum_tokens_and_cost(session, project_id)
+
+            task_counts: dict[str, int] = {}
+            for task in tasks:
+                task_counts[task.status] = task_counts.get(task.status, 0) + 1
+
+            return ProjectInspection(
+                project=self._to_project_summary(project),
+                run_id=run.id if run is not None else None,
+                current_stage=run.current_stage if run is not None else project.lifecycle_stage,
+                run_status=run.status if run is not None else None,
+                pending_gate_id=run.pending_gate_id if run is not None else None,
+                pending_gates=[self._to_gate_summary(g) for g in pending_gates],
+                task_counts=task_counts,
+                total_tasks=len(tasks),
+                completed_tasks=task_counts.get("completed", 0),
+                artifacts=[self._to_artifact_summary(a) for a in artifacts],
+                total_tokens=total_tokens,
+                cost_usd=cost_usd,
+                last_error=run.last_error if run is not None else None,
+            )
