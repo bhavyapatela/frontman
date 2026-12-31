@@ -68,7 +68,11 @@ def create_app(*, settings: Settings | None = None) -> FastAPI:
         return {"status": "ok", "service": "frontman-api"}
 
     @app.get("/api/overview")
-    def overview(factory: FactoryDependency) -> dict[str, Any]:
+    def overview(factory: FactoryDependency) -> Any:
+        get_overview = getattr(factory, "get_overview", None)
+        if callable(get_overview):
+            return get_overview()
+
         projects = factory.list_projects()
         totals: dict[str, int] = {
             "projects": len(projects),
