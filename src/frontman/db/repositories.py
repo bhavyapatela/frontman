@@ -5,7 +5,7 @@ from typing import Any
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from frontman.core.errors import DatabaseError
+from frontman.core.errors import DatabaseError, ValidationError
 from frontman.db.models import ApprovalGate, Artifact, ExecutionLog, Project, Task, TokenUsage
 
 
@@ -149,6 +149,96 @@ class TaskRepository:
     def get(self, session: Session, task_id: uuid.UUID) -> Task | None:
         return session.get(Task, task_id)
 
+    def list_for_project(
+        self,
+        session: Session,
+        project_id: uuid.UUID,
+        *,
+        status: str | None = None,
+    ) -> list[Task]:
+        stmt = select(Task).where(Task.project_id == project_id)
+        if status is not None:
+            stmt = stmt.where(Task.status == status)
+        stmt = stmt.order_by(Task.created_at.asc())
+        return list(session.scalars(stmt))
+
+    def add_dependency(
+        self,
+        session: Session,
+        task_id: uuid.UUID,
+        depends_on_task_id: uuid.UUID,
+    ) -> None:
+        if task_id == depends_on_task_id:
+            raise ValidationError(
+                "A task cannot depend on itself.",
+                code="SELF_DEPENDENCY",
+                context={"task_id": str(task_id)},
+            )
+        task = session.get(Task, task_id)
+        if task is None:
+            raise DatabaseError(
+                f"Task {task_id} not found.",
+                code="TASK_NOT_FOUND",
+                recoverable=False,
+                context={"task_id": str(task_id)},
+            )
+        dep_task = session.get(Task, depends_on_task_id)
+        if dep_task is None:
+            raise DatabaseError(
+                f"Dependency task {depends_on_task_id} not found.",
+                code="TASK_NOT_FOUND",
+                recoverable=False,
+                context={"depends_on_task_id": str(depends_on_task_id)},
+            )
+        if dep_task not in task.dependencies:
+            task.dependencies.append(dep_task)
+            session.flush()
+
+    def update_status(
+        self,
+        session: Session,
+        task_id: uuid.UUID,
+        status: str,
+        *,
+        branch_name: str | None = None,
+        worktree_path: str | None = None,
+        claimed_by: str | None = None,
+        clear_claim: bool = False,
+    ) -> Task:
+        task = session.get(Task, task_id)
+        if task is None:
+            raise DatabaseError(
+                f"Task {task_id} not found.",
+                code="TASK_NOT_FOUND",
+                recoverable=False,
+                context={"task_id": str(task_id)},
+            )
+        task.status = status
+        if branch_name is not None:
+            task.branch_name = branch_name
+        if worktree_path is not None:
+            task.worktree_path = worktree_path
+        if clear_claim:
+            task.claimed_by = None
+            task.claimed_at = None
+        elif claimed_by is not None:
+            task.claimed_by = claimed_by
+        session.flush()
+        return task
+
+    def increment_retry(self, session: Session, task_id: uuid.UUID) -> Task:
+        task = session.get(Task, task_id)
+        if task is None:
+            raise DatabaseError(
+                f"Task {task_id} not found.",
+                code="TASK_NOT_FOUND",
+                recoverable=False,
+                context={"task_id": str(task_id)},
+            )
+        task.retry_count += 1
+        session.flush()
+        return task
+
 
 class ApprovalGateRepository:
     def create(
@@ -166,6 +256,25 @@ class ApprovalGateRepository:
         session.add(gate)
         session.flush()
         return gate
+
+    def get(self, session: Session, gate_id: uuid.UUID) -> ApprovalGate | None:
+        return session.get(ApprovalGate, gate_id)
+
+    def list_for_project(self, session: Session, project_id: uuid.UUID) -> list[ApprovalGate]:
+        stmt = (
+            select(ApprovalGate)
+            .where(ApprovalGate.project_id == project_id)
+            .order_by(ApprovalGate.created_at.asc())
+        )
+        return list(session.scalars(stmt))
+
+    def list_pending(self, session: Session, project_id: uuid.UUID) -> list[ApprovalGate]:
+        stmt = (
+            select(ApprovalGate)
+            .where(ApprovalGate.project_id == project_id, ApprovalGate.status == "pending")
+            .order_by(ApprovalGate.created_at.asc())
+        )
+        return list(session.scalars(stmt))
 
 
 class ExecutionLogRepository:
