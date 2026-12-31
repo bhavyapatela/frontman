@@ -219,6 +219,23 @@ class _InMemorySession:
             )
             return sec[:limit_val] if limit_val is not None else sec
 
+        if "FROM token_usage" in sql:
+            records = sorted(
+                (usage for usage in self._store.token_usage if usage.project_id == pid),
+                key=lambda usage: usage.created_at,
+            )
+            if "DESC" in sql:
+                records.reverse()
+            limit_val = next(
+                (
+                    value
+                    for key, value in params.items()
+                    if "param" in key and isinstance(value, int)
+                ),
+                None,
+            )
+            return records[:limit_val] if limit_val is not None else records
+
         if "FROM workflow_runs" in sql:
             return [r for r in self._store.runs.values() if pid is None or r.project_id == pid]
 
@@ -316,6 +333,45 @@ def _init_repo(repo: Path) -> None:
     (repo / "pyproject.toml").write_text("[tool.ruff]\n[tool.mypy]\n", encoding="utf-8")
     subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
     subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True)
+
+
+def test_factory_lists_recent_persisted_token_usage(tmp_path: Path) -> None:
+    store = _InMemoryStore()
+    factory = FactoryOrchestrator.for_testing(
+        session_factory=store.session_factory(),
+        use_budget_store=False,
+        record_token_usage=False,
+    )
+    project = factory.create_project("usage-sample", tmp_path)
+    factory._record_token_usage(
+        project_id=project.id,
+        task_id=None,
+        agent_role="planner",
+        provider="mock",
+        model="deterministic",
+        prompt_tokens=12,
+        completion_tokens=8,
+        cost_usd=Decimal("0.000120"),
+        status="completed",
+    )
+    factory._record_token_usage(
+        project_id=project.id,
+        task_id=None,
+        agent_role="architect",
+        provider="mock",
+        model="deterministic",
+        prompt_tokens=16,
+        completion_tokens=9,
+        cost_usd=Decimal("0.000160"),
+        status="completed",
+    )
+
+    usage = factory.list_usage(project.id, limit=1)
+
+    assert len(usage) == 1
+    assert usage[0].agent_role == "architect"
+    assert usage[0].total_tokens == 25
+    assert usage[0].cost_usd == Decimal("0.000160")
 
 
 @pytest.mark.asyncio

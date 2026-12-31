@@ -45,6 +45,7 @@ if TYPE_CHECKING:
         ProjectInspection,
         ProjectSummary,
         TaskSummary,
+        TokenUsageSummary,
         WorkflowProgress,
     )
     from frontman.orchestrator.integrator import IntegrationCoordinator, IntegrationResult
@@ -60,6 +61,7 @@ _LAZY_EXPORTS = {
     "ProjectInspection": "factory",
     "ProjectSummary": "factory",
     "TaskSummary": "factory",
+    "TokenUsageSummary": "factory",
     "WorkflowProgress": "factory",
     "IntegrationCoordinator": "integrator",
     "IntegrationResult": "integrator",
@@ -107,6 +109,7 @@ __all__ = [
     "TaskScheduleOutcome",
     "TaskScheduler",
     "TaskSummary",
+    "TokenUsageSummary",
     "WorkflowProgress",
     "WorkflowStage",
     "WorkflowState",

@@ -177,6 +177,14 @@ def create_app(*, settings: Settings | None = None) -> FastAPI:
     ) -> Any:
         return factory.list_artifacts(project_id, verify_checksums=verify_checksums)
 
+    @app.get("/api/projects/{project_id}/usage")
+    def list_usage(
+        project_id: UUID,
+        factory: FactoryDependency,
+        limit: Annotated[int, Query(ge=1, le=5000)] = 500,
+    ) -> Any:
+        return factory.list_usage(project_id, limit=limit)
+
     @app.get("/api/projects/{project_id}/logs")
     def list_logs(
         project_id: UUID,

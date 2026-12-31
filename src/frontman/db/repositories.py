@@ -373,6 +373,21 @@ class TokenUsageRepository:
         stmt = stmt.order_by(TokenUsage.created_at.asc())
         return list(session.scalars(stmt))
 
+    def list_recent_for_project(
+        self,
+        session: Session,
+        project_id: uuid.UUID,
+        *,
+        limit: int,
+    ) -> list[TokenUsage]:
+        stmt = (
+            select(TokenUsage)
+            .where(TokenUsage.project_id == project_id)
+            .order_by(TokenUsage.created_at.desc())
+            .limit(limit)
+        )
+        return list(reversed(list(session.scalars(stmt))))
+
     def sum_tokens_and_cost(
         self,
         session: Session,

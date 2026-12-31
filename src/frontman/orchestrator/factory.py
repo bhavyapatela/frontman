@@ -111,6 +111,21 @@ class ArtifactSummary(BaseModel):
     created_at: datetime
 
 
+class TokenUsageSummary(BaseModel):
+    id: uuid.UUID
+    project_id: uuid.UUID
+    task_id: uuid.UUID | None = None
+    agent_role: str
+    provider: str
+    model: str
+    prompt_tokens: int
+    completion_tokens: int
+    total_tokens: int
+    cost_usd: Decimal | None = None
+    status: str
+    created_at: datetime
+
+
 class LogEntrySummary(BaseModel):
     id: uuid.UUID
     project_id: uuid.UUID
@@ -851,6 +866,34 @@ class FactoryOrchestrator:
                     created_at=art.created_at or self._utcnow(),
                 )
                 for art in artifacts
+            ]
+
+    def list_usage(self, project_id: uuid.UUID, *, limit: int = 500) -> list[TokenUsageSummary]:
+        if not 1 <= limit <= 5000:
+            raise ValueError("limit must be between 1 and 5000")
+        with self._session() as session:
+            self._require_project(session, project_id)
+            records = self._token_usage_repo.list_recent_for_project(
+                session,
+                project_id,
+                limit=limit,
+            )
+            return [
+                TokenUsageSummary(
+                    id=record.id,
+                    project_id=record.project_id,
+                    task_id=record.task_id,
+                    agent_role=record.agent_role,
+                    provider=record.provider,
+                    model=record.model,
+                    prompt_tokens=record.prompt_tokens,
+                    completion_tokens=record.completion_tokens,
+                    total_tokens=record.prompt_tokens + record.completion_tokens,
+                    cost_usd=record.cost_usd,
+                    status=record.status,
+                    created_at=record.created_at or self._utcnow(),
+                )
+                for record in records
             ]
 
     def list_logs(
