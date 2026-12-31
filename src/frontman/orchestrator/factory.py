@@ -43,6 +43,7 @@ from frontman.llm.mock_provider import DeterministicMockProvider
 from frontman.llm.provider import LLMProvider
 from frontman.orchestrator.approvals import ApprovalManager, GateType
 from frontman.orchestrator.artifacts import ArtifactService
+from frontman.orchestrator.claiming import transition_task_status
 from frontman.orchestrator.graph import PAUSABLE_GATES, TERMINAL_STAGES
 from frontman.orchestrator.integrator import IntegrationCoordinator, IntegrationResult
 from frontman.orchestrator.recovery import RecoveryManager
@@ -738,3 +739,155 @@ class FactoryOrchestrator:
             break
 
         return self._to_progress(state)
+
+    def list_approvals(
+        self,
+        project_id: uuid.UUID,
+        *,
+        pending_only: bool = True,
+    ) -> list[GateSummary]:
+        with self._session() as session:
+            self._require_project(session, project_id)
+            gates = (
+                self._gate_repo.list_pending(session, project_id)
+                if pending_only
+                else self._gate_repo.list_for_project(session, project_id)
+            )
+            return [self._to_gate_summary(g) for g in gates]
+
+    def resolve_approval(
+        self,
+        gate_id: uuid.UUID,
+        *,
+        approved: bool,
+        feedback: str | None = None,
+    ) -> GateSummary:
+        state_to_advance: WorkflowState | None = None
+        with self._session() as session:
+            resolved = self._approval_manager.resolve_gate(
+                session,
+                gate_id=gate_id,
+                approved=approved,
+                feedback=feedback,
+            )
+            if (
+                approved
+                and resolved.gate_type == GateType.HIGH_RISK.value
+                and resolved.task_id is not None
+            ):
+                blocked_task = self._task_repo.get(session, resolved.task_id)
+                if blocked_task is not None and blocked_task.status == "blocked":
+                    transition_task_status(
+                        session,
+                        blocked_task.id,
+                        expected_from="blocked",
+                        to_status="pending",
+                        clear_claim=True,
+                    )
+
+            run = self._run_repo.get_latest_for_project(session, resolved.project_id)
+            if run is not None and run.pending_gate_id == gate_id:
+                state_to_advance = self._load_workflow_state(session, resolved.project_id)
+
+            summary = GateSummary(
+                id=resolved.id,
+                project_id=resolved.project_id,
+                task_id=resolved.task_id,
+                gate_type=resolved.gate_type,
+                status=resolved.status,
+                feedback=resolved.feedback,
+                resolved_at=resolved.resolved_at,
+                created_at=resolved.created_at or self._utcnow(),
+            )
+
+        if state_to_advance is not None:
+            self._workflow.apply_gate_decision(
+                state_to_advance,
+                approved=approved,
+                feedback=feedback,
+            )
+        return summary
+
+    def list_tasks(self, project_id: uuid.UUID) -> list[TaskSummary]:
+        with self._session() as session:
+            self._require_project(session, project_id)
+            return [
+                self._to_task_summary(task)
+                for task in self._task_repo.list_for_project(session, project_id)
+            ]
+
+    def list_artifacts(
+        self,
+        project_id: uuid.UUID,
+        *,
+        artifact_type: str | None = None,
+        verify_checksums: bool = False,
+    ) -> list[ArtifactSummary]:
+        with self._session() as session:
+            self._require_project(session, project_id)
+            artifacts = self._artifact_service.list_artifacts(
+                session,
+                project_id,
+                artifact_type=artifact_type,
+            )
+            return [
+                ArtifactSummary(
+                    id=art.id,
+                    project_id=art.project_id,
+                    type=art.type,
+                    version=art.version,
+                    checksum=art.checksum,
+                    is_approved=art.is_approved,
+                    integrity_valid=(
+                        self._artifact_service.verify_integrity(art) if verify_checksums else None
+                    ),
+                    created_at=art.created_at or self._utcnow(),
+                )
+                for art in artifacts
+            ]
+
+    def list_logs(
+        self,
+        project_id: uuid.UUID,
+        *,
+        security: bool = False,
+        limit: int = 50,
+    ) -> list[LogEntrySummary]:
+        with self._session() as session:
+            self._require_project(session, project_id)
+            if security:
+                sec_logs = self._security_log_repo.list_for_project(
+                    session, project_id, limit=limit
+                )
+                return [
+                    LogEntrySummary(
+                        id=entry.id,
+                        project_id=entry.project_id,
+                        task_id=entry.task_id,
+                        category="security",
+                        actor=entry.actor,
+                        action_or_event=entry.event_type,
+                        status_or_decision=entry.decision,
+                        severity=entry.severity,
+                        details=dict(entry.details or {}),
+                        created_at=entry.created_at or self._utcnow(),
+                    )
+                    for entry in sec_logs
+                ]
+
+            exec_logs = self._log_repo.list_for_project(session, project_id, limit=limit)
+            return [
+                LogEntrySummary(
+                    id=entry.id,
+                    project_id=entry.project_id,
+                    task_id=entry.task_id,
+                    category="execution",
+                    actor=entry.agent_role,
+                    action_or_event=entry.action,
+                    status_or_decision=entry.status,
+                    severity=None,
+                    details=dict(entry.details or {}),
+                    created_at=entry.created_at or self._utcnow(),
+                )
+                for entry in exec_logs
+            ]
