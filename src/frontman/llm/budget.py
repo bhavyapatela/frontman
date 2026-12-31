@@ -228,7 +228,7 @@ class SQLTokenBudgetStore:
             return self._reservation_model
         models_mod = importlib.import_module("frontman.db.models")
         model = getattr(models_mod, "TokenBudgetReservation", None)
-        if model is None:
+        if not isinstance(model, type):
             raise RuntimeError("TokenBudgetReservation model is not defined in frontman.db.models.")
         self._reservation_model = model
         return model
