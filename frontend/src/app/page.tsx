@@ -107,7 +107,7 @@ export default function DashboardPage() {
                         <td className="mono-cell" title={run.project.repo_path}>{run.project.repo_path}</td>
                         <td><Link className="row-arrow" href={`/projects/${run.project.id}`} aria-label={`Open ${run.project.name}`}><ArrowUpRight size={16} /></Link></td>
                       </tr>
-                    )}</tbody>
+                    ))}</tbody>
                   </table>
                 </div>
               )}
