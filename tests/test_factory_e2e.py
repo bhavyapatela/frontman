@@ -12,7 +12,6 @@ from alembic.config import Config
 from sqlalchemy import Engine
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session, sessionmaker
-from tests.test_db import resolve_test_database_url
 
 from frontman.agents.contracts import ArtifactType, FileEdit
 from frontman.agents.implementer import _ImplementerPayload
@@ -48,6 +47,7 @@ from frontman.orchestrator.factory import FactoryOrchestrator
 from frontman.orchestrator.state import WorkflowStage
 from frontman.verification import VerificationRunner
 from frontman.workspace.runner import CommandResult
+from tests.test_db import resolve_test_database_url
 
 
 class _PassRunner:
@@ -199,7 +199,7 @@ class _InMemorySession:
 
         if "FROM approval_gates" in sql:
             gates = [g for g in self._store.gates.values() if pid is None or g.project_id == pid]
-            if "approval_gates.status" in sql:
+            if "approval_gates.status =" in sql:
                 gates = [g for g in gates if g.status == "pending"]
             return gates
 
@@ -416,7 +416,17 @@ async def test_factory_orchestrator_full_idea_to_delivery_e2e(tmp_path: Path) ->
     assert exc_unapproved.value.code == "GATE_NOT_APPROVED"
 
     # Approve final delivery gate -> deliver_project merges to main and writes DeliveryReport
-    factory.resolve_approval(p3.pending_gate_id, approved=True, feedback="Ship it")
+    resolved_delivery_gate = factory.resolve_approval(
+        p3.pending_gate_id, approved=True, feedback="Ship it"
+    )
+    assert resolved_delivery_gate.status == "approved"
+    delivery_gates = factory.list_approvals(proj.id, pending_only=False)
+    assert any(
+        gate.id == p3.pending_gate_id
+        and gate.gate_type == "final_delivery"
+        and gate.status == "approved"
+        for gate in delivery_gates
+    )
     delivery = await factory.deliver_project(proj.id)
     assert delivery.delivered is True
     assert delivery.delivery_report_id is not None

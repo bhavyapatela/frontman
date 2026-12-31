@@ -1,3 +1,6 @@
+from importlib import import_module
+from typing import TYPE_CHECKING, Any
+
 from frontman.orchestrator.approvals import (
     ApprovalError,
     ApprovalGateRecord,
@@ -19,32 +22,62 @@ from frontman.orchestrator.claiming import (
     release_claim,
     transition_task_status,
 )
-from frontman.orchestrator.factory import (
-    ArtifactSummary,
-    DeliveryOutcome,
-    FactoryOrchestrator,
-    GateSummary,
-    LogEntrySummary,
-    ProjectInspection,
-    ProjectSummary,
-    TaskSummary,
-    WorkflowProgress,
-)
 from frontman.orchestrator.graph import (
     TRANSITION_TABLE,
     FrontmanStateGraph,
     route_next_stage,
     validate_transition,
 )
-from frontman.orchestrator.integrator import IntegrationCoordinator, IntegrationResult
 from frontman.orchestrator.recovery import RecoveryAction, RecoveryManager, RecoveryPlan
-from frontman.orchestrator.scheduler import TaskScheduleOutcome, TaskScheduler
 from frontman.orchestrator.state import (
     WorkflowStage,
     WorkflowState,
     compute_checkpoint_checksum,
 )
-from frontman.orchestrator.workflow import FrontmanWorkflow
+
+if TYPE_CHECKING:
+    from frontman.orchestrator.factory import (
+        ArtifactSummary,
+        DeliveryOutcome,
+        FactoryOrchestrator,
+        GateSummary,
+        LogEntrySummary,
+        ProjectInspection,
+        ProjectSummary,
+        TaskSummary,
+        WorkflowProgress,
+    )
+    from frontman.orchestrator.integrator import IntegrationCoordinator, IntegrationResult
+    from frontman.orchestrator.scheduler import TaskScheduleOutcome, TaskScheduler
+    from frontman.orchestrator.workflow import FrontmanWorkflow
+
+_LAZY_EXPORTS = {
+    "ArtifactSummary": "factory",
+    "DeliveryOutcome": "factory",
+    "FactoryOrchestrator": "factory",
+    "GateSummary": "factory",
+    "LogEntrySummary": "factory",
+    "ProjectInspection": "factory",
+    "ProjectSummary": "factory",
+    "TaskSummary": "factory",
+    "WorkflowProgress": "factory",
+    "IntegrationCoordinator": "integrator",
+    "IntegrationResult": "integrator",
+    "TaskScheduleOutcome": "scheduler",
+    "TaskScheduler": "scheduler",
+    "FrontmanWorkflow": "workflow",
+}
+
+
+def __getattr__(name: str) -> Any:
+    module_name = _LAZY_EXPORTS.get(name)
+    if module_name is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    module = import_module(f"frontman.orchestrator.{module_name}")
+    value = getattr(module, name)
+    globals()[name] = value
+    return value
+
 
 __all__ = [
     "ARTIFACT_LIFECYCLE_ORDER",

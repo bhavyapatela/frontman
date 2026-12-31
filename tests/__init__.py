@@ -1,0 +1,1 @@
+"""FRONTMAN test suite package."""
