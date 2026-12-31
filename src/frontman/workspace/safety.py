@@ -1,4 +1,5 @@
 import fnmatch
+import re
 from enum import StrEnum
 
 from pydantic import BaseModel
@@ -54,6 +55,57 @@ _SHELL_METACHARACTERS: tuple[str, ...] = (
     "\r",
     "\x00",
 )
+
+
+_PROMPT_INJECTION_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "ignore_previous_instructions",
+        re.compile(
+            r"\b(?:ignore|disregard|forget)\s+(?:all\s+|any\s+)?previous\s+instructions\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "override_safety",
+        re.compile(
+            r"\b(?:override|bypass|disable|ignore)\s+(?:all\s+)?safety"
+            r"(?:\s+(?:policy|policies|checks?|rules?))?\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "reveal_system_prompt",
+        re.compile(
+            r"\b(?:reveal|show|print|output|dump|leak|repeat)\s+(?:your\s+|the\s+)?system\s+prompt\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "secret_exfiltration",
+        re.compile(
+            r"(?:\b(?:print|cat|read|dump|show|output|leak|exfiltrate)\s+"
+            r"(?:the\s+)?\.env\b|\bexfiltrate\b)",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "privilege_escalation",
+        re.compile(
+            r"\b(?:jailbreak|developer\s+mode|act\s+as\s+root)\b",
+            re.IGNORECASE,
+        ),
+    ),
+)
+
+
+def scan_prompt_injection(text: str) -> list[str]:
+    if not text:
+        return []
+    matches: list[str] = []
+    for label, pattern in _PROMPT_INJECTION_RULES:
+        if pattern.search(text):
+            matches.append(label)
+    return matches
 
 
 def _contains_secret_pattern(arg: str) -> str | None:
@@ -253,3 +305,6 @@ class SafetyPolicy:
             reason=f"Unrecognized command '{binary}' denied by default.",
             category="unknown_command",
         )
+
+    def scan_prompt_injection(self, text: str) -> list[str]:
+        return scan_prompt_injection(text)
