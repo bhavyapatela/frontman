@@ -84,6 +84,22 @@ def _require_non_empty(value: str, *, param_hint: str) -> str:
     return stripped
 
 
+def _call_factory_method(
+    factory: FactoryOrchestrator,
+    method_name: str,
+    *args: Any,
+    **kwargs: Any,
+) -> Any:
+    method = getattr(factory, method_name, None)
+    if not callable(method):
+        raise FrontmanError(
+            f"FactoryOrchestrator.{method_name} is not available.",
+            code="UNSUPPORTED_OPERATION",
+            recoverable=False,
+        )
+    return method(*args, **kwargs)
+
+
 @contextmanager
 def _factory() -> Iterator[FactoryOrchestrator]:
     try:
@@ -246,16 +262,123 @@ def tasks(
 def artifacts(
     project: str = typer.Argument(..., help="Project UUID"),
     verify: bool = typer.Option(False, "--verify", help="Verify artifact checksums"),
+    show: str | None = typer.Option(None, "--show", help="Show full content for artifact UUID"),
     output_format: OutputFormat = _FORMAT_JSON_OPTION,
 ) -> None:
-    """List project artifacts, optionally checking integrity."""
+    """List project artifacts, or inspect a single artifact with --show."""
     project_id = _project_id(project)
+    artifact_id = _project_id(show, param_hint="--show") if show is not None else None
     with _factory() as factory:
+        if artifact_id is not None:
+            _emit(
+                _call_factory_method(
+                    factory,
+                    "get_artifact",
+                    project_id,
+                    artifact_id,
+                    verify_checksum=verify,
+                ),
+                output_format=output_format,
+            )
+            return
         _emit(
             factory.list_artifacts(project_id, verify_checksums=verify),
             output_format=output_format,
             title="Artifacts",
         )
+
+
+@app.command("artifact-show")
+def artifact_show(
+    project: str = typer.Argument(..., help="Project UUID"),
+    artifact_id: str = typer.Argument(..., help="Artifact UUID"),
+    verify: bool = typer.Option(True, "--verify/--no-verify", help="Verify artifact checksum"),
+    output_format: OutputFormat = _FORMAT_JSON_OPTION,
+) -> None:
+    """Show full persisted content and integrity metadata for an artifact."""
+    parsed_project_id = _project_id(project)
+    parsed_artifact_id = _project_id(artifact_id, param_hint="ARTIFACT_ID")
+    with _factory() as factory:
+        _emit(
+            _call_factory_method(
+                factory,
+                "get_artifact",
+                parsed_project_id,
+                parsed_artifact_id,
+                verify_checksum=verify,
+            ),
+            output_format=output_format,
+        )
+
+
+@app.command("history")
+def history(
+    project: str = typer.Argument(..., help="Project UUID"),
+    limit: int = typer.Option(100, "--limit", min=1, max=1000, help="Maximum checkpoints"),
+    output_format: OutputFormat = _FORMAT_JSON_OPTION,
+) -> None:
+    """List persisted workflow checkpoints for a project."""
+    project_id = _project_id(project)
+    with _factory() as factory:
+        _emit(
+            _call_factory_method(factory, "list_checkpoints", project_id, limit=limit),
+            output_format=output_format,
+            title="Checkpoints",
+        )
+
+
+@app.command("verification")
+def verification(
+    project: str = typer.Argument(..., help="Project UUID"),
+    output_format: OutputFormat = _FORMAT_JSON_OPTION,
+) -> None:
+    """Show persisted verification evidence summaries for a project."""
+    project_id = _project_id(project)
+    with _factory() as factory:
+        _emit(
+            _call_factory_method(factory, "list_verification_evidence", project_id),
+            output_format=output_format,
+            title="Verification Evidence",
+        )
+
+
+@app.command("task-diff")
+def task_diff(
+    project: str = typer.Argument(..., help="Project UUID"),
+    task_id: str = typer.Argument(..., help="Task UUID"),
+    base: str = typer.Option(
+        "frontman/integration",
+        "--base",
+        help="Base branch to compare the task branch against",
+    ),
+    output_format: OutputFormat = _FORMAT_JSON_OPTION,
+) -> None:
+    """Inspect the Git diff for a task branch or worktree."""
+    parsed_project_id = _project_id(project)
+    parsed_task_id = _project_id(task_id, param_hint="TASK_ID")
+    clean_base = _require_non_empty(base, param_hint="--base")
+    with _factory() as factory:
+        _emit(
+            _call_factory_method(
+                factory,
+                "get_task_diff",
+                parsed_project_id,
+                parsed_task_id,
+                base_branch=clean_base,
+            ),
+            output_format=output_format,
+        )
+
+
+@app.command("deliver")
+def deliver(
+    project: str = typer.Argument(..., help="Project UUID"),
+    output_format: OutputFormat = _FORMAT_JSON_OPTION,
+) -> None:
+    """Execute final project delivery after delivery gate approval."""
+    project_id = _project_id(project)
+    with _factory() as factory:
+        _emit(asyncio.run(factory.deliver_project(project_id)), output_format=output_format)
 
 
 @app.command("status")
