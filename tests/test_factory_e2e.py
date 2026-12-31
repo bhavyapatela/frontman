@@ -11,6 +11,7 @@ from sqlalchemy.orm import Session, sessionmaker
 from frontman.agents.contracts import ArtifactType, FileEdit
 from frontman.agents.implementer import _ImplementerPayload
 from frontman.agents.task_planner import TaskDraft, _TaskPlanPayload
+from frontman.core.errors import RecoveryError
 from frontman.db.models import (
     ApprovalGate,
     Artifact,
@@ -429,3 +430,164 @@ async def test_factory_orchestrator_full_idea_to_delivery_e2e(tmp_path: Path) ->
     sec_logs = factory.list_logs(proj.id, security=True, limit=100)
     assert len(exec_logs) > 0
     assert len(sec_logs) > 0
+
+
+@pytest.mark.asyncio
+async def test_factory_gate_rejection_and_high_risk_pause_resume(tmp_path: Path) -> None:
+    repo = tmp_path / "risk_repo"
+    repo.mkdir()
+    _init_repo(repo)
+
+    store = _InMemoryStore()
+    provider = DeterministicMockProvider()
+    provider.enqueue_for_schema(
+        "_TaskPlanPayload",
+        _TaskPlanPayload(
+            tasks=[
+                TaskDraft(
+                    key="runner",
+                    title="Add script runner",
+                    description="Implement safe runner helper",
+                    acceptance_criteria="Security scan passes",
+                    depends_on=[],
+                )
+            ]
+        ),
+    )
+    provider.enqueue_for_schema(
+        "_ImplementerPayload",
+        _ImplementerPayload(
+            changed_files=["src/helper.py"],
+            summary="Unsafe subprocess draft",
+            blockers=[],
+            file_edits=[
+                FileEdit(
+                    path="src/helper.py",
+                    content="import subprocess\nsubprocess.run('echo 1', shell=True)\n",
+                    action="create",
+                )
+            ],
+        ),
+        _ImplementerPayload(
+            changed_files=["src/helper.py"],
+            summary="Safe helper after review",
+            blockers=[],
+            file_edits=[
+                FileEdit(
+                    path="src/helper.py",
+                    content="def ping() -> str:\n    return 'ok'\n",
+                    action="create",
+                )
+            ],
+        ),
+    )
+
+    factory = FactoryOrchestrator.for_testing(
+        session_factory=store.session_factory(),
+        llm_provider=provider,
+        verification_runner=VerificationRunner(command_runner=_PassRunner()),  # type: ignore[arg-type]
+        use_budget_store=False,
+    )
+
+    proj = factory.create_project("risk-demo", repo)
+    p1 = await factory.submit_idea(proj.id, "Build CLI helper")
+    assert p1.pending_gate_id is not None
+
+    # Reject spec_arch -> re-plan -> v2 requirements & spec
+    factory.resolve_approval(p1.pending_gate_id, approved=False, feedback="Clarify CLI constraints")
+    p1_replan = await factory.run_project(proj.id)
+    assert p1_replan.stage == WorkflowStage.GATE_SPEC_ARCH
+    assert p1_replan.pending_gate_id is not None
+    req_arts = factory.list_artifacts(proj.id, artifact_type=ArtifactType.REQUIREMENTS.value)
+    assert [a.version for a in req_arts] == [1, 2]
+
+    # Approve v2 spec_arch -> task planning -> approve task_plan
+    factory.resolve_approval(p1_replan.pending_gate_id, approved=True)
+    p2 = await factory.run_project(proj.id)
+    assert p2.stage == WorkflowStage.GATE_TASK_PLAN
+    assert p2.pending_gate_id is not None
+    factory.resolve_approval(p2.pending_gate_id, approved=True)
+
+    # Run tasks -> security reviewer triggers GATE_HIGH_RISK
+    p_risk = await factory.run_project(proj.id)
+    assert p_risk.stage == WorkflowStage.GATE_HIGH_RISK
+    assert p_risk.pending_gate_id is not None
+    assert p_risk.high_risk_reason is not None
+
+    # Approve high-risk gate -> task is unblocked and resumes cleanly to GATE_DELIVERY
+    factory.resolve_approval(
+        p_risk.pending_gate_id, approved=True, feedback="Safe rewrite approved"
+    )
+    p_resumed = await factory.run_project(proj.id)
+    assert p_resumed.stage == WorkflowStage.GATE_DELIVERY
+    assert p_resumed.pending_gate_id is not None
+
+
+@pytest.mark.asyncio
+async def test_factory_crash_recovery_and_tampered_checkpoint(tmp_path: Path) -> None:
+    repo = tmp_path / "rec_repo"
+    repo.mkdir()
+    _init_repo(repo)
+
+    store = _InMemoryStore()
+    provider = DeterministicMockProvider()
+    provider.enqueue_for_schema(
+        "_TaskPlanPayload",
+        _TaskPlanPayload(
+            tasks=[
+                TaskDraft(
+                    key="t1",
+                    title="Task 1",
+                    description="Create module 1",
+                    acceptance_criteria="Checks pass",
+                    depends_on=[],
+                )
+            ]
+        ),
+    )
+    provider.enqueue_for_schema(
+        "_ImplementerPayload",
+        _ImplementerPayload(
+            changed_files=["src/mod1.py"],
+            summary="Create mod1",
+            blockers=[],
+            file_edits=[FileEdit(path="src/mod1.py", content="X = 1\n", action="create")],
+        ),
+    )
+
+    factory = FactoryOrchestrator.for_testing(
+        session_factory=store.session_factory(),
+        llm_provider=provider,
+        verification_runner=VerificationRunner(command_runner=_PassRunner()),  # type: ignore[arg-type]
+        use_budget_store=False,
+    )
+    proj = factory.create_project("rec-demo", repo)
+    p1 = await factory.submit_idea(proj.id, "Recoverable app")
+    assert p1.pending_gate_id is not None
+    factory.resolve_approval(p1.pending_gate_id, approved=True)
+    p2 = await factory.run_project(proj.id)
+    assert p2.pending_gate_id is not None
+    factory.resolve_approval(p2.pending_gate_id, approved=True)
+
+    # Simulate crash while task is claimed
+    task = next(iter(store.tasks.values()))
+    task.status = "claimed"
+    task.claimed_by = "crashed-worker"
+
+    plan = factory.recover_project(proj.id)
+    assert plan.checkpoint_verified is True
+    assert task.status == "pending"
+    assert str(task.id) in plan.reset_task_ids
+
+    p_done = await factory.run_project(proj.id)
+    assert p_done.stage == WorkflowStage.GATE_DELIVERY
+
+    # Tampering checkpoint fails closed on recover_project and run_project
+    store.checkpoints[-1].checksum = "sha256:tampered"
+    with pytest.raises(RecoveryError) as exc_rec:
+        factory.recover_project(proj.id)
+    assert exc_rec.value.code == "CHECKPOINT_CHECKSUM_MISMATCH"
+
+    with pytest.raises(RecoveryError) as exc_run:
+        await factory.run_project(proj.id)
+    assert exc_run.value.code == "CHECKPOINT_CHECKSUM_MISMATCH"
