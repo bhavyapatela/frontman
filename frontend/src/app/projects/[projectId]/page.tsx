@@ -10,6 +10,7 @@ import {
   CirclePlay,
   FileCheck2,
   GitBranch,
+  History,
   RotateCcw,
   ShieldCheck,
   type LucideIcon,
@@ -29,6 +30,8 @@ export default function ProjectDetailPage() {
   const inspection = useQuery({ queryKey: ["project", projectId], queryFn: () => api.inspect(projectId), enabled: Boolean(projectId), refetchInterval: 10_000 });
   const tasks = useQuery({ queryKey: ["tasks", projectId], queryFn: () => api.tasks(projectId), enabled: Boolean(projectId), refetchInterval: 10_000 });
   const artifacts = useQuery({ queryKey: ["artifacts", projectId], queryFn: () => api.artifacts(projectId, true), enabled: Boolean(projectId), refetchInterval: 20_000 });
+  const checkpoints = useQuery({ queryKey: ["checkpoints", projectId], queryFn: () => api.checkpoints(projectId, 100), enabled: Boolean(projectId), refetchInterval: 10_000 });
+  const verification = useQuery({ queryKey: ["verification", projectId], queryFn: () => api.verification(projectId), enabled: Boolean(projectId), refetchInterval: 15_000 });
   const logs = useQuery({ queryKey: ["logs", projectId], queryFn: () => api.logs(projectId, false, 12), enabled: Boolean(projectId), refetchInterval: 10_000 });
   const securityLogs = useQuery({ queryKey: ["security-logs", projectId], queryFn: () => api.logs(projectId, true, 12), enabled: Boolean(projectId), refetchInterval: 15_000 });
   const [idea, setIdea] = useState("");
@@ -37,6 +40,8 @@ export default function ProjectDetailPage() {
       queryClient.invalidateQueries({ queryKey: ["project", projectId] }),
       queryClient.invalidateQueries({ queryKey: ["tasks", projectId] }),
       queryClient.invalidateQueries({ queryKey: ["artifacts", projectId] }),
+      queryClient.invalidateQueries({ queryKey: ["checkpoints", projectId] }),
+      queryClient.invalidateQueries({ queryKey: ["verification", projectId] }),
       queryClient.invalidateQueries({ queryKey: ["logs", projectId] }),
       queryClient.invalidateQueries({ queryKey: ["security-logs", projectId] }),
       queryClient.invalidateQueries({ queryKey: ["overview"] }),
@@ -100,9 +105,38 @@ export default function ProjectDetailPage() {
           {inspection.data.last_error && <div className="project-error"><strong>Last workflow error</strong><span>{inspection.data.last_error}</span></div>}
 
           <section className="surface pipeline-panel">
-            <div className="section-header"><div><div className="section-kicker"><Activity size={14} /> PIPELINE STATE</div><h2>Persisted workflow position</h2></div><StatusBadge status={inspection.data.run_status ?? "not started"} /></div>
+            <div className="section-header"><div><div className="section-kicker"><History size={14} /> PIPELINE STATE</div><h2>Persisted workflow position &amp; checkpoint history</h2></div><StatusBadge status={inspection.data.run_status ?? "not started"} /></div>
             <div className="pipeline-current"><span className="pipeline-index">CURRENT RECORD</span><div className="pipeline-current-marker"><span className="pulse-dot" /></div><div><strong>{inspection.data.current_stage.replaceAll("_", " ")}</strong><span>{inspection.data.run_status ? `Run ${inspection.data.run_status}` : "No workflow run recorded yet"}</span></div></div>
-            <p className="pipeline-note">Only the stage currently stored by FRONTMAN is shown here. Historical stage completion and duration are not inferred.</p>
+
+            {checkpoints.isLoading && <LoadingBlock label="Loading persisted checkpoints" />}
+            {checkpoints.isError && <ErrorPanel message={checkpoints.error.message} onRetry={() => void checkpoints.refetch()} />}
+            {checkpoints.data && checkpoints.data.length === 0 && (
+              <p className="pipeline-note">No workflow checkpoints recorded yet.</p>
+            )}
+            {checkpoints.data && checkpoints.data.length > 0 && (
+              <div className="log-table-wrap mt-3">
+                <table className="data-table">
+                  <thead>
+                    <tr>
+                      <th>Step</th>
+                      <th>Stage</th>
+                      <th>Checksum</th>
+                      <th>Recorded</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {checkpoints.data.map((cp) => (
+                      <tr key={cp.id}>
+                        <td className="number-cell">#{cp.step_index}</td>
+                        <td className="log-event">{cp.stage.replaceAll("_", " ")}</td>
+                        <td className="mono-cell" title={cp.checksum}>{cp.checksum.slice(0, 20)}</td>
+                        <td>{formatDate(cp.created_at)}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
           </section>
 
           <div className="project-detail-grid">
@@ -134,6 +168,55 @@ export default function ProjectDetailPage() {
               ))}</div>}
             </section>
           </div>
+
+          <section className="surface detail-section project-activity-section">
+            <div className="section-header">
+              <div><div className="section-kicker"><CheckCircle2 size={14} /> QUALITY GATES</div><h2>Verification evidence</h2></div>
+              <span className="section-total">{verification.data?.length ?? "—"}</span>
+            </div>
+            {verification.isLoading && <LoadingBlock label="Loading persisted verification evidence" />}
+            {verification.isError && <ErrorPanel message={verification.error.message} onRetry={() => void verification.refetch()} />}
+            {verification.data && verification.data.length === 0 && (
+              <EmptyPanel title="No verification evidence recorded" detail="Persisted pytest, ruff, and mypy check evidence will appear here after task verification." />
+            )}
+            {verification.data && verification.data.length > 0 && (
+              <div className="space-y-3">
+                {verification.data.map((item) => (
+                  <div key={item.artifact_id} className="rounded border border-[var(--border-soft)] bg-[var(--surface-raised)] p-3 text-xs space-y-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-2">
+                        <StatusBadge status={item.decision} />
+                        <strong>Evidence v{item.version}</strong>
+                        <span className={`integrity-tag ${item.integrity_valid ? "integrity-good" : "integrity-bad"}`}>
+                          {item.integrity_valid ? "verified" : "invalid"}
+                        </span>
+                      </div>
+                      <span className="text-[var(--text-muted)]">{formatDate(item.created_at)}</span>
+                    </div>
+                    {item.summary && <p className="text-[var(--text-secondary)] m-0">{item.summary}</p>}
+                    {item.checks.length > 0 && (
+                      <div className="flex flex-wrap gap-2">
+                        {item.checks.map((check, idx) => (
+                          <span key={`${check.name}-${idx}`} className="inline-flex items-center gap-1.5 rounded border border-[var(--border)] bg-[var(--canvas)] px-2 py-1 font-mono text-[11px]">
+                            <span>{check.name}:</span>
+                            <StatusBadge status={check.status} />
+                            {check.returncode !== undefined && check.returncode !== null && (
+                              <span className="text-[var(--text-muted)]">(rc={check.returncode})</span>
+                            )}
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                    {item.missing_capabilities.length > 0 && (
+                      <div className="text-[11px] text-[var(--amber)]">
+                        Missing capabilities: {item.missing_capabilities.join(", ")}
+                      </div>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+          </section>
 
           <section className="surface detail-section project-activity-section">
             <div className="section-header"><div><div className="section-kicker"><Activity size={14} /> RECORDED EVENTS</div><h2>Execution log</h2></div><Link href="/approvals" className="quiet-action">Approval queue <ArrowUpRight size={14} /></Link></div>
