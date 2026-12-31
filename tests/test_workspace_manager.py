@@ -180,3 +180,20 @@ def test_file_exists_and_diff_summary(tmp_path: Path) -> None:
     subprocess.run(["git", "init", "-b", "main"], cwd=ws, check=True, capture_output=True)
     summary = mgr.get_diff_summary(ws)
     assert "hello.txt" in summary
+
+
+def test_unc_paths_rejected_with_boundary_error(tmp_path: Path) -> None:
+    mgr = WorkspaceManager()
+    ws = mgr.create_workspace(tmp_path / "ws")
+
+    for unc in (
+        r"\\server\share\file.txt",
+        "//server/share/file.txt",
+        r"\\127.0.0.1\c$\secret.txt",
+    ):
+        with pytest.raises(WorkspaceBoundaryError, match="UNC"):
+            mgr.resolve_path(ws, unc)
+        with pytest.raises(WorkspaceBoundaryError, match="UNC"):
+            mgr.read_file(ws, unc)
+        with pytest.raises(WorkspaceBoundaryError, match="UNC"):
+            mgr.write_file(ws, unc, "blocked")

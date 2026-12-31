@@ -88,6 +88,8 @@ class WorkspaceManager:
         raw_path = str(relative_path)
         if "\x00" in raw_path:
             raise WorkspaceBoundaryError("Null byte in path is not permitted.")
+        if raw_path.startswith(("\\\\", "//")):
+            raise WorkspaceBoundaryError("UNC paths are not permitted.")
 
         candidate = Path(relative_path)
         if candidate.is_absolute() or candidate.drive or candidate.anchor:
