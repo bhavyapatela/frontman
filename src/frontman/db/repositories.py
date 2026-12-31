@@ -1,5 +1,5 @@
 import uuid
-from datetime import datetime
+from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Any
 
@@ -11,10 +11,12 @@ from frontman.db.models import (
     ApprovalGate,
     Artifact,
     Decision,
+    DeliveryReport,
     ExecutionLog,
     Project,
     SecurityAuditLog,
     Task,
+    TokenBudgetReservation,
     TokenUsage,
     WorkflowCheckpoint,
     WorkflowRun,
@@ -614,3 +616,168 @@ class WorkflowCheckpointRepository:
             .order_by(WorkflowCheckpoint.step_index.asc())
         )
         return list(session.scalars(stmt))
+
+
+class DeliveryReportRepository:
+    def create(
+        self,
+        session: Session,
+        project_id: uuid.UUID,
+        summary: str,
+        total_tasks: int,
+        completed_tasks: int,
+        total_tokens: int,
+        estimated_cost_usd: Decimal,
+        report_payload: dict[str, Any],
+        checksum: str,
+        *,
+        run_id: uuid.UUID | None = None,
+        artifact_id: uuid.UUID | None = None,
+        approved_at: datetime | None = None,
+    ) -> DeliveryReport:
+        report = DeliveryReport(
+            project_id=project_id,
+            run_id=run_id,
+            artifact_id=artifact_id,
+            summary=summary,
+            total_tasks=total_tasks,
+            completed_tasks=completed_tasks,
+            total_tokens=total_tokens,
+            estimated_cost_usd=estimated_cost_usd,
+            report_payload=report_payload,
+            checksum=checksum,
+            approved_at=approved_at,
+        )
+        session.add(report)
+        session.flush()
+        return report
+
+    def get(self, session: Session, report_id: uuid.UUID) -> DeliveryReport | None:
+        return session.get(DeliveryReport, report_id)
+
+    def get_latest_for_project(
+        self, session: Session, project_id: uuid.UUID
+    ) -> DeliveryReport | None:
+        stmt = (
+            select(DeliveryReport)
+            .where(DeliveryReport.project_id == project_id)
+            .order_by(DeliveryReport.created_at.desc())
+            .limit(1)
+        )
+        return session.scalar(stmt)
+
+    def list_for_project(self, session: Session, project_id: uuid.UUID) -> list[DeliveryReport]:
+        stmt = (
+            select(DeliveryReport)
+            .where(DeliveryReport.project_id == project_id)
+            .order_by(DeliveryReport.created_at.asc())
+        )
+        return list(session.scalars(stmt))
+
+    def mark_approved(
+        self,
+        session: Session,
+        report_id: uuid.UUID,
+        *,
+        approved_at: datetime | None = None,
+    ) -> DeliveryReport:
+        report = session.get(DeliveryReport, report_id)
+        if report is None:
+            raise DatabaseError(
+                f"DeliveryReport {report_id} not found.",
+                code="DELIVERY_REPORT_NOT_FOUND",
+                recoverable=False,
+                context={"report_id": str(report_id)},
+            )
+        report.approved_at = approved_at if approved_at is not None else datetime.now(UTC)
+        session.flush()
+        return report
+
+
+class TokenBudgetReservationRepository:
+    def create(
+        self,
+        session: Session,
+        project_id: uuid.UUID,
+        estimated_tokens: int,
+        *,
+        task_id: uuid.UUID | None = None,
+        status: str = "reserved",
+    ) -> TokenBudgetReservation:
+        reservation = TokenBudgetReservation(
+            project_id=project_id,
+            task_id=task_id,
+            estimated_tokens=estimated_tokens,
+            status=status,
+        )
+        session.add(reservation)
+        session.flush()
+        return reservation
+
+    def get(self, session: Session, reservation_id: uuid.UUID) -> TokenBudgetReservation | None:
+        return session.get(TokenBudgetReservation, reservation_id)
+
+    def list_active_for_project(
+        self, session: Session, project_id: uuid.UUID
+    ) -> list[TokenBudgetReservation]:
+        stmt = (
+            select(TokenBudgetReservation)
+            .where(
+                TokenBudgetReservation.project_id == project_id,
+                TokenBudgetReservation.status == "reserved",
+            )
+            .order_by(TokenBudgetReservation.created_at.asc())
+        )
+        return list(session.scalars(stmt))
+
+    def sum_reserved_tokens(
+        self,
+        session: Session,
+        project_id: uuid.UUID,
+        *,
+        task_id: uuid.UUID | None = None,
+    ) -> int:
+        stmt = select(func.coalesce(func.sum(TokenBudgetReservation.estimated_tokens), 0)).where(
+            TokenBudgetReservation.project_id == project_id,
+            TokenBudgetReservation.status == "reserved",
+        )
+        if task_id is not None:
+            stmt = stmt.where(TokenBudgetReservation.task_id == task_id)
+        total = session.scalar(stmt)
+        return int(total or 0)
+
+    def reconcile(
+        self,
+        session: Session,
+        reservation_id: uuid.UUID,
+        actual_tokens: int,
+    ) -> TokenBudgetReservation:
+        reservation = session.get(TokenBudgetReservation, reservation_id)
+        if reservation is None:
+            raise DatabaseError(
+                f"TokenBudgetReservation {reservation_id} not found.",
+                code="BUDGET_RESERVATION_NOT_FOUND",
+                recoverable=False,
+                context={"reservation_id": str(reservation_id)},
+            )
+        reservation.actual_tokens = actual_tokens
+        reservation.status = "reconciled"
+        session.flush()
+        return reservation
+
+    def release(
+        self,
+        session: Session,
+        reservation_id: uuid.UUID,
+    ) -> TokenBudgetReservation:
+        reservation = session.get(TokenBudgetReservation, reservation_id)
+        if reservation is None:
+            raise DatabaseError(
+                f"TokenBudgetReservation {reservation_id} not found.",
+                code="BUDGET_RESERVATION_NOT_FOUND",
+                recoverable=False,
+                context={"reservation_id": str(reservation_id)},
+            )
+        reservation.status = "released"
+        session.flush()
+        return reservation
