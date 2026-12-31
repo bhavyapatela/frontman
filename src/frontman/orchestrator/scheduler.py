@@ -201,6 +201,8 @@ class TaskScheduler:
         task: _TaskSnapshot,
         wt_info: WorktreeInfo,
         context: AgentContext,
+        *,
+        repo_root: Path,
     ) -> ImplementerOutput:
         criteria = [AcceptanceCriterion(id="ac-1", description=task.acceptance_criteria)]
         impl_out = await self._implementer.run(
@@ -215,7 +217,7 @@ class TaskScheduler:
         if impl_out.status == AgentStatus.SUCCEEDED and impl_out.commit_sha is None:
             inspected = await asyncio.to_thread(
                 self._worktree_mgr.inspect_worktree,
-                wt_info.path.parent.parent,
+                repo_root,
                 str(task.id),
             )
             if inspected.is_dirty:
@@ -558,7 +560,9 @@ class TaskScheduler:
                         repo_root=repo_root,
                         integration_branch=integration_branch,
                     )
-                    impl_out = await self._run_implementer(task, wt_info, context)
+                    impl_out = await self._run_implementer(
+                        task, wt_info, context, repo_root=repo_root
+                    )
                     changed_files = list(impl_out.changed_files)
 
                     if impl_out.status == AgentStatus.BLOCKED:
