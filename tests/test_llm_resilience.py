@@ -2,7 +2,14 @@ from decimal import Decimal
 
 import pytest
 
-from frontman.llm import CostEstimate, CostEstimator, ModelPricing
+from frontman.llm import (
+    CircuitBreaker,
+    CircuitBreakerOpenError,
+    CircuitState,
+    CostEstimate,
+    CostEstimator,
+    ModelPricing,
+)
 
 
 def test_cost_estimator_groq_known_models_and_mock() -> None:
@@ -50,3 +57,61 @@ def test_cost_estimator_unknown_model_uses_fallback_and_custom_override() -> Non
 
     with pytest.raises(ValueError):
         estimator.estimate_cost("llama-3.3-70b-versatile", -1, 10)
+
+
+@pytest.mark.asyncio
+async def test_circuit_breaker_transitions_and_cooldown_probe() -> None:
+    now = 10.0
+
+    def clock() -> float:
+        return now
+
+    breaker = CircuitBreaker(
+        failure_threshold=3,
+        recovery_timeout_seconds=20.0,
+        clock=clock,
+        provider_name="groq",
+    )
+
+    async def succeed() -> str:
+        return "ok"
+
+    async def fail() -> str:
+        raise RuntimeError("boom")
+
+    assert breaker.state == CircuitState.CLOSED
+    assert await breaker.call(succeed) == "ok"
+
+    for _ in range(2):
+        with pytest.raises(RuntimeError):
+            await breaker.call(fail)
+    assert breaker.state == CircuitState.CLOSED
+    assert breaker.failure_count == 2
+
+    # Success resets failure counter while closed
+    assert await breaker.call(succeed) == "ok"
+    assert breaker.failure_count == 0
+
+    for _ in range(3):
+        with pytest.raises(RuntimeError):
+            await breaker.call(fail)
+    assert breaker.state == CircuitState.OPEN
+
+    with pytest.raises(CircuitBreakerOpenError) as exc_info:
+        await breaker.call(succeed)
+    assert exc_info.value.retryable is True
+    assert exc_info.value.retry_after == pytest.approx(20.0)
+
+    # Cooldown elapses -> HALF_OPEN; failed probe trips back to OPEN
+    now = 30.0
+    assert breaker.state == CircuitState.HALF_OPEN
+    with pytest.raises(RuntimeError):
+        await breaker.call(fail)
+    assert breaker.state == CircuitState.OPEN
+
+    # Second cooldown elapses -> HALF_OPEN; successful probe resets to CLOSED
+    now = 55.0
+    assert breaker.state == CircuitState.HALF_OPEN
+    assert await breaker.call(succeed) == "ok"
+    assert breaker.state == CircuitState.CLOSED
+    assert breaker.failure_count == 0
