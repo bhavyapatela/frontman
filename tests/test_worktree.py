@@ -94,7 +94,18 @@ def test_list_commit_and_cleanup_merged_worktrees(
         capture_output=True,
     )
     subprocess.run(
-        ["git", "merge", "--no-ff", "frontman/task-t1", "-m", "merge t1"],
+        [
+            "git",
+            "-c",
+            "user.name=Test User",
+            "-c",
+            "user.email=test@example.com",
+            "merge",
+            "--no-ff",
+            "frontman/task-t1",
+            "-m",
+            "merge t1",
+        ],
         cwd=int_wt,
         check=True,
         capture_output=True,

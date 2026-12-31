@@ -178,7 +178,8 @@ class WorkspaceManager:
         if target.exists() and not overwrite:
             raise WorkspaceError(f"File already exists and overwrite=False: {relative_path}")
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(content, encoding="utf-8")
+        with target.open("w", encoding="utf-8", newline="") as file:
+            file.write(content)
         return target
 
     def list_dir(self, workspace_root: Path, relative_path: str | Path = ".") -> list[Path]:

@@ -189,7 +189,7 @@ class GitWorktreeManager:
                 continue
 
             self._run_git(repo_root, ["worktree", "remove", str(info.path)])
-            self._run_git(repo_root, ["branch", "-d", info.branch_name])
+            self._run_git(repo_root, ["branch", "-D", info.branch_name])
             removed.append(info.branch_name)
 
         return removed
