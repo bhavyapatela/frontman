@@ -226,3 +226,71 @@ def fail_task(
     )
     session.flush()
     return task
+
+
+def propagate_blocked_dependents(
+    session: Session,
+    project_id: uuid.UUID,
+    *,
+    log_repo: ExecutionLogRepository | None = None,
+) -> list[uuid.UUID]:
+    tasks = list(
+        session.scalars(
+            select(Task).where(Task.project_id == project_id).order_by(Task.created_at.asc())
+        )
+    )
+    if not tasks:
+        return []
+
+    by_id: dict[uuid.UUID, Task] = {task.id: task for task in tasks}
+    dep_ids_by_task: dict[uuid.UUID, list[uuid.UUID]] = {
+        task.id: [dep.id for dep in task.dependencies] for task in tasks
+    }
+
+    dep_rows = session.execute(
+        select(
+            task_dependencies.c.task_id,
+            task_dependencies.c.depends_on_task_id,
+        ).where(task_dependencies.c.task_id.in_(list(by_id.keys())))
+    ).all()
+    for row in dep_rows:
+        t_id, dep_id = row[0], row[1]
+        if t_id in dep_ids_by_task and dep_id not in dep_ids_by_task[t_id]:
+            dep_ids_by_task[t_id].append(dep_id)
+
+    repo = log_repo or ExecutionLogRepository()
+    blocked_ids: list[uuid.UUID] = []
+
+    while True:
+        progressed = False
+        for task in tasks:
+            if task.status != "pending":
+                continue
+            blocking_deps = [
+                dep_id
+                for dep_id in dep_ids_by_task.get(task.id, [])
+                if dep_id in by_id and by_id[dep_id].status in {"failed", "blocked"}
+            ]
+            if blocking_deps:
+                task.status = "blocked"
+                task.claimed_by = None
+                task.claimed_at = None
+                blocked_ids.append(task.id)
+                repo.append(
+                    session,
+                    project_id=project_id,
+                    task_id=task.id,
+                    agent_role="scheduler",
+                    action="task_blocked_by_dependency",
+                    status="blocked",
+                    details={
+                        "blocking_dependency_ids": [str(dep_id) for dep_id in blocking_deps],
+                    },
+                )
+                progressed = True
+        if not progressed:
+            break
+
+    if blocked_ids:
+        session.flush()
+    return blocked_ids
