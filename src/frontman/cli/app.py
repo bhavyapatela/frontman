@@ -1,5 +1,4 @@
 import asyncio
-import json
 import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -9,6 +8,14 @@ from typing import Any
 import typer
 
 from frontman import __version__
+from frontman.cli.rendering import (
+    DoctorCheckItem,
+    DoctorReport,
+    OutputFormat,
+    render_doctor_report,
+    render_error,
+    render_output,
+)
 from frontman.core.config import Settings, load_settings
 from frontman.core.errors import FrontmanError
 from frontman.db.session import DatabaseSessionManager, get_db_identity
@@ -20,6 +27,18 @@ app = typer.Typer(
     no_args_is_help=True,
 )
 _REPO_OPTION = typer.Option(Path("."), "--repo", help="Target Git repository")
+_FORMAT_JSON_OPTION = typer.Option(
+    OutputFormat.JSON,
+    "--format",
+    case_sensitive=False,
+    help="Output format (json or text)",
+)
+_FORMAT_TEXT_OPTION = typer.Option(
+    OutputFormat.TEXT,
+    "--format",
+    case_sensitive=False,
+    help="Output format (text or json)",
+)
 
 
 def _version_callback(value: bool) -> None:
@@ -42,14 +61,13 @@ def main(
     return None
 
 
-def _emit(value: Any) -> None:
-    if hasattr(value, "model_dump"):
-        value = value.model_dump(mode="json")
-    elif isinstance(value, list):
-        value = [
-            item.model_dump(mode="json") if hasattr(item, "model_dump") else item for item in value
-        ]
-    typer.echo(json.dumps(value, indent=2, sort_keys=True, default=str))
+def _emit(
+    value: Any,
+    *,
+    output_format: OutputFormat = OutputFormat.JSON,
+    title: str | None = None,
+) -> None:
+    typer.echo(render_output(value, output_format=output_format, title=title))
 
 
 def _project_id(value: str, *, param_hint: str = "PROJECT") -> uuid.UUID:
@@ -73,7 +91,7 @@ def _factory() -> Iterator[FactoryOrchestrator]:
         with FactoryOrchestrator(settings=settings) as factory:
             yield factory
     except FrontmanError as exc:
-        typer.echo(f"Error [{exc.code}]: {exc.message}", err=True)
+        typer.echo(render_error(exc), err=True)
         raise typer.Exit(1) from exc
 
 
@@ -81,23 +99,41 @@ def _settings() -> Settings:
     try:
         return load_settings()
     except FrontmanError as exc:
-        typer.echo(f"Error [{exc.code}]: {exc.message}", err=True)
+        typer.echo(render_error(exc), err=True)
         raise typer.Exit(1) from exc
 
 
 @app.command("doctor")
-def doctor() -> None:
+def doctor(
+    output_format: OutputFormat = _FORMAT_TEXT_OPTION,
+) -> None:
     """Check configuration and database connectivity without exposing secrets."""
     settings = _settings()
+    checks = [DoctorCheckItem(name="Configuration", status="ok", ok=True)]
+    as_json = output_format == OutputFormat.JSON
     try:
         with DatabaseSessionManager(settings.database_url) as manager:
             if not manager.ping():
-                typer.echo("Database: unavailable", err=True)
+                checks.append(DoctorCheckItem(name="Database", status="unavailable", ok=False))
+                report = DoctorReport(overall_ok=False, checks=checks)
+                typer.echo(render_doctor_report(report, as_json=as_json), err=True)
                 raise typer.Exit(1)
     except FrontmanError as exc:
-        typer.echo(f"Database: unavailable [{exc.code}]", err=True)
+        checks.append(
+            DoctorCheckItem(
+                name="Database",
+                status=f"unavailable [{exc.code}]",
+                ok=False,
+                detail=exc.message,
+            )
+        )
+        report = DoctorReport(overall_ok=False, checks=checks)
+        typer.echo(render_doctor_report(report, as_json=as_json), err=True)
         raise typer.Exit(1) from exc
-    typer.echo("Configuration: OK\nDatabase: OK")
+
+    checks.append(DoctorCheckItem(name="Database", status="ok", ok=True))
+    report = DoctorReport(overall_ok=True, checks=checks)
+    typer.echo(render_doctor_report(report, as_json=as_json))
 
 
 @app.command("init")
@@ -105,6 +141,7 @@ def init(
     name: str = typer.Argument(..., help="Project name"),
     repo_path: Path = _REPO_OPTION,
     token_budget: int = typer.Option(100_000, "--budget", min=1, help="Project token budget"),
+    output_format: OutputFormat = _FORMAT_JSON_OPTION,
 ) -> None:
     """Register a repository as a FRONTMAN project."""
     clean_name = _require_non_empty(name, param_hint="NAME")
@@ -113,88 +150,119 @@ def init(
             "repository path must be an existing directory", param_hint="--repo"
         )
     with _factory() as factory:
-        _emit(factory.create_project(clean_name, repo_path, token_budget))
+        _emit(
+            factory.create_project(clean_name, repo_path, token_budget),
+            output_format=output_format,
+        )
 
 
 @app.command("list")
-def list_projects() -> None:
+def list_projects(
+    output_format: OutputFormat = _FORMAT_JSON_OPTION,
+) -> None:
     """List registered projects."""
     with _factory() as factory:
-        _emit(factory.list_projects())
+        _emit(factory.list_projects(), output_format=output_format, title="Projects")
 
 
 @app.command("inspect")
-def inspect(project: str = typer.Argument(..., help="Project UUID")) -> None:
+def inspect(
+    project: str = typer.Argument(..., help="Project UUID"),
+    output_format: OutputFormat = _FORMAT_JSON_OPTION,
+) -> None:
     """Show a project's workflow, gates, tasks, and artifacts."""
     project_id = _project_id(project)
     with _factory() as factory:
-        _emit(factory.inspect_project(project_id))
+        _emit(factory.inspect_project(project_id), output_format=output_format)
 
 
 @app.command("submit")
 def submit(
     project: str = typer.Argument(..., help="Project UUID"),
     idea: str = typer.Argument(..., help="Idea to submit"),
+    output_format: OutputFormat = _FORMAT_JSON_OPTION,
 ) -> None:
     """Submit an idea to a project workflow."""
     project_id = _project_id(project)
     clean_idea = _require_non_empty(idea, param_hint="IDEA")
     with _factory() as factory:
-        _emit(asyncio.run(factory.submit_idea(project_id, clean_idea)))
+        _emit(asyncio.run(factory.submit_idea(project_id, clean_idea)), output_format=output_format)
 
 
 @app.command("run")
-def run_project(project: str = typer.Argument(..., help="Project UUID")) -> None:
+def run_project(
+    project: str = typer.Argument(..., help="Project UUID"),
+    output_format: OutputFormat = _FORMAT_JSON_OPTION,
+) -> None:
     """Advance a project workflow and execute ready tasks."""
     project_id = _project_id(project)
     with _factory() as factory:
-        _emit(asyncio.run(factory.run_project(project_id)))
+        _emit(asyncio.run(factory.run_project(project_id)), output_format=output_format)
 
 
 @app.command("approve")
 def approve(
     gate_id: str = typer.Argument(..., help="Approval gate UUID"),
     feedback: str | None = typer.Option(None, "--feedback", help="Optional review feedback"),
+    output_format: OutputFormat = _FORMAT_JSON_OPTION,
 ) -> None:
     """Approve a pending human approval gate."""
     parsed_gate_id = _project_id(gate_id, param_hint="GATE_ID")
     with _factory() as factory:
-        _emit(factory.resolve_approval(parsed_gate_id, approved=True, feedback=feedback))
+        _emit(
+            factory.resolve_approval(parsed_gate_id, approved=True, feedback=feedback),
+            output_format=output_format,
+        )
 
 
 @app.command("reject")
 def reject(
     gate_id: str = typer.Argument(..., help="Approval gate UUID"),
     feedback: str = typer.Option(..., "--feedback", help="Reason for rejection"),
+    output_format: OutputFormat = _FORMAT_JSON_OPTION,
 ) -> None:
     """Reject a pending human approval gate with feedback."""
     parsed_gate_id = _project_id(gate_id, param_hint="GATE_ID")
     clean_feedback = _require_non_empty(feedback, param_hint="--feedback")
     with _factory() as factory:
-        _emit(factory.resolve_approval(parsed_gate_id, approved=False, feedback=clean_feedback))
+        _emit(
+            factory.resolve_approval(parsed_gate_id, approved=False, feedback=clean_feedback),
+            output_format=output_format,
+        )
 
 
 @app.command("tasks")
-def tasks(project: str = typer.Argument(..., help="Project UUID")) -> None:
+def tasks(
+    project: str = typer.Argument(..., help="Project UUID"),
+    output_format: OutputFormat = _FORMAT_JSON_OPTION,
+) -> None:
     """List a project's tasks and their statuses."""
     project_id = _project_id(project)
     with _factory() as factory:
-        _emit(factory.list_tasks(project_id))
+        _emit(factory.list_tasks(project_id), output_format=output_format, title="Tasks")
 
 
 @app.command("artifacts")
 def artifacts(
     project: str = typer.Argument(..., help="Project UUID"),
     verify: bool = typer.Option(False, "--verify", help="Verify artifact checksums"),
+    output_format: OutputFormat = _FORMAT_JSON_OPTION,
 ) -> None:
     """List project artifacts, optionally checking integrity."""
     project_id = _project_id(project)
     with _factory() as factory:
-        _emit(factory.list_artifacts(project_id, verify_checksums=verify))
+        _emit(
+            factory.list_artifacts(project_id, verify_checksums=verify),
+            output_format=output_format,
+            title="Artifacts",
+        )
 
 
 @app.command("status")
-def status(project: str = typer.Argument(..., help="Project UUID")) -> None:
+def status(
+    project: str = typer.Argument(..., help="Project UUID"),
+    output_format: OutputFormat = _FORMAT_JSON_OPTION,
+) -> None:
     """Show the current project workflow status."""
     project_id = _project_id(project)
     with _factory() as factory:
@@ -212,7 +280,9 @@ def status(project: str = typer.Argument(..., help="Project UUID")) -> None:
                 "total_tokens": inspection.total_tokens,
                 "cost_usd": inspection.cost_usd,
                 "last_error": inspection.last_error,
-            }
+            },
+            output_format=output_format,
+            title="Project Status",
         )
 
 
@@ -220,23 +290,34 @@ def status(project: str = typer.Argument(..., help="Project UUID")) -> None:
 def logs(
     project: str = typer.Argument(..., help="Project UUID"),
     limit: int = typer.Option(100, "--limit", min=1, max=1000, help="Maximum entries"),
+    security: bool = typer.Option(False, "--security", help="Show security audit logs"),
+    output_format: OutputFormat = _FORMAT_JSON_OPTION,
 ) -> None:
     """List project execution and audit logs."""
     project_id = _project_id(project)
     with _factory() as factory:
-        _emit(factory.list_logs(project_id, limit=limit))
+        _emit(
+            factory.list_logs(project_id, security=security, limit=limit),
+            output_format=output_format,
+            title="Logs",
+        )
 
 
 @app.command("recover")
-def recover(project: str = typer.Argument(..., help="Project UUID")) -> None:
+def recover(
+    project: str = typer.Argument(..., help="Project UUID"),
+    output_format: OutputFormat = _FORMAT_JSON_OPTION,
+) -> None:
     """Reconcile persisted workflow state and recover a project."""
     project_id = _project_id(project)
     with _factory() as factory:
-        _emit(factory.recover_project(project_id))
+        _emit(factory.recover_project(project_id), output_format=output_format)
 
 
 @app.command("config")
-def config() -> None:
+def config(
+    output_format: OutputFormat = _FORMAT_JSON_OPTION,
+) -> None:
     """Show effective non-secret configuration."""
     settings = _settings()
     _emit(
@@ -250,7 +331,9 @@ def config() -> None:
             "use_mock_llm": settings.use_mock_llm,
             "docker_isolation_enabled": settings.docker_isolation_enabled,
             "max_workflow_iterations": settings.max_workflow_iterations,
-        }
+        },
+        output_format=output_format,
+        title="Configuration",
     )
 
 
