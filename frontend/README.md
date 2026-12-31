@@ -25,17 +25,21 @@ Copy-Item .env.example .env.local
 npm run dev
 ```
 
-Open `http://localhost:3000`. The browser app uses `http://127.0.0.1:8000` by default. Set `NEXT_PUBLIC_FRONTMAN_API_URL` in `.env.local` to change the API URL. The backend currently binds to loopback and allows the local Next.js origins configured in its CORS policy.
+Open `http://localhost:3000`. The browser app uses `http://127.0.0.1:8000` by default. Set `NEXT_PUBLIC_FRONTMAN_API_URL` in `.env.local` to change the API URL. The backend binds to loopback (`127.0.0.1`) and allows the local Next.js origins configured in its CORS policy.
 
 ## Views and data
 
-- **Overview:** persisted project totals, running workflows, pending approvals, task counts, token totals, estimated cost, recent execution/security activity, and registered projects.
-- **Projects:** searchable project registry and creation for an existing local repository.
-- **Project workspace:** current workflow stage, tasks, approval gates, artifact metadata and checksum status, execution and security records, idea submission, workflow run, recovery, and delivery actions.
-- **Approvals:** approve or reject persisted gates with a recorded review note.
-- **Usage:** token counts grouped by day from the latest bounded usage-record window returned by the API.
+- **Overview (`src/app/page.tsx`):** batched persisted project totals (`GET /api/overview`), active factory runs table, recent execution/security activity feed, bounded daily token usage chart, and project cards.
+- **Projects (`src/app/projects/page.tsx`):** searchable project registry and repository registration form.
+- **Project workspace (`src/app/projects/[projectId]/page.tsx`):**
+  - Current workflow stage and persisted checkpoint history table (`GET /api/projects/{id}/checkpoints`).
+  - Task list with expandable per-task Git branch/worktree diff inspection (`GET /api/projects/{id}/tasks/{task_id}/diff`).
+  - Artifact metadata with integrity verification status and an expandable persisted artifact content viewer (`GET /api/projects/{id}/artifacts/{artifact_id}`).
+  - Persisted verification evidence panel showing decision, summary, check return codes, and missing capabilities (`GET /api/projects/{id}/verification`).
+  - Execution log, security audit findings, idea submission, workflow advance (`run`), `recover`, and `deliver` controls.
+- **Approvals (`src/app/approvals/page.tsx`):** approve or reject persisted gates (`spec_arch`, `task_plan`, `high_risk`, `final_delivery`) with recorded review feedback.
 
-The UI polls server state. It does not claim live agent presence, push events, stage durations, artifact-content access, or a complete historical cost timeline. The estimated cost shown in project/overview summaries is distinct from a per-day historical cost series.
+The UI polls server state. It does not claim live agent presence, SSE/WebSocket push events, stage durations, or an unbounded historical cost timeline. The estimated cost shown in project and overview summaries is distinct from a per-day historical cost series.
 
 ## Checks
 
@@ -46,4 +50,4 @@ npm run typecheck
 npm run build
 ```
 
-The Python API contract and route behavior are documented in [`../docs/development/API_REFERENCE.md`](../docs/development/API_REFERENCE.md). The current evidence and unavailable runtime checks are tracked in [`../docs/development/VERIFICATION_BACKLOG.md`](../docs/development/VERIFICATION_BACKLOG.md).
+Note: Frontend TypeScript compilation and Next.js production builds remain unverified in environments without installed `frontend/node_modules`. The Python API contract and route behavior are documented in [`../docs/development/API_REFERENCE.md`](../docs/development/API_REFERENCE.md), and current evidence/blockers are tracked in [`../docs/development/VERIFICATION_BACKLOG.md`](../docs/development/VERIFICATION_BACKLOG.md).
