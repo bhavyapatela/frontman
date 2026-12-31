@@ -1,6 +1,7 @@
 import json
 from datetime import UTC, datetime
 from typing import Any
+from uuid import UUID
 
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -10,12 +11,14 @@ from frontman.agents.contracts import (
     AgentOutput,
     AgentStatus,
     ArchitectInput,
+    ArchitectOutput,
+    ArtifactReference,
     ArtifactType,
     PlannerInput,
     PlannerOutput,
 )
 from frontman.agents.planner import PlannerAgent
-from frontman.agents.task_planner import TaskPlannerAgent, TaskPlannerInput
+from frontman.agents.task_planner import TaskPlannerAgent, TaskPlannerInput, TaskPlannerOutput
 from frontman.db.repositories import (
     ExecutionLogRepository,
     ProjectRepository,
@@ -288,29 +291,189 @@ class FrontmanWorkflow:
         state.stage = WorkflowStage.GATE_SPEC_ARCH
         return state
 
+    @staticmethod
+    def _serialize_architecture(output: ArchitectOutput, feedback: str | None) -> str:
+        payload = {
+            "components": list(output.components),
+            "interfaces": list(output.interfaces),
+            "data_flows": list(output.data_flows),
+            "technology_tradeoffs": list(output.technology_tradeoffs),
+            "architectural_risks": list(output.architectural_risks),
+            "feedback": feedback,
+        }
+        return json.dumps(payload, indent=2, sort_keys=True)
+
+    @staticmethod
+    def _serialize_task_plan(output: TaskPlannerOutput, feedback: str | None) -> str:
+        payload = {
+            "tasks": [draft.model_dump(mode="json") for draft in output.tasks],
+            "feedback": feedback,
+        }
+        return json.dumps(payload, indent=2, sort_keys=True)
+
+    def _build_context_refs(
+        self,
+        session: Session | None,
+        project_id: UUID,
+        artifact_types: tuple[ArtifactType, ...],
+    ) -> list[ArtifactReference]:
+        refs: list[ArtifactReference] = []
+        for art_type in artifact_types:
+            art = self._artifact_service.get_latest(session, project_id, art_type)
+            if art is not None:
+                refs.append(
+                    ArtifactReference(
+                        artifact_id=art.id,
+                        artifact_type=art_type,
+                        version=art.version,
+                        checksum=art.checksum,
+                    )
+                )
+        return refs
+
+    def _materialize_tasks(
+        self,
+        session: Session,
+        project_id: UUID,
+        task_plan_output: TaskPlannerOutput,
+    ) -> list[UUID]:
+        key_to_task_id: dict[str, UUID] = {}
+        created_ids: list[UUID] = []
+        for draft in task_plan_output.tasks:
+            if draft.key in key_to_task_id:
+                raise ValueError(f"Duplicate task key in task plan: {draft.key}")
+            task = self._task_repo.create(
+                session,
+                project_id=project_id,
+                title=draft.title,
+                description=draft.description,
+                acceptance_criteria=draft.acceptance_criteria,
+            )
+            key_to_task_id[draft.key] = task.id
+            created_ids.append(task.id)
+
+        for draft in task_plan_output.tasks:
+            task_id = key_to_task_id[draft.key]
+            for dep_key in draft.depends_on:
+                dep_id = key_to_task_id.get(dep_key)
+                if dep_id is None:
+                    raise ValueError(
+                        f"Task '{draft.key}' references unknown dependency '{dep_key}'."
+                    )
+                self._task_repo.add_dependency(session, task_id, dep_id)
+        return created_ids
+
     async def _node_task_planning(self, state: WorkflowState) -> WorkflowState:
-        ctx = AgentContext(project_id=state.project_id)
-        await self._architect.run(
+        if self._session_factory is not None:
+            with session_scope(self._session_factory) as session:
+                arch_refs = self._build_context_refs(
+                    session,
+                    state.project_id,
+                    (ArtifactType.REQUIREMENTS, ArtifactType.SPEC),
+                )
+        else:
+            arch_refs = self._build_context_refs(
+                None,
+                state.project_id,
+                (ArtifactType.REQUIREMENTS, ArtifactType.SPEC),
+            )
+
+        arch_ctx = AgentContext(project_id=state.project_id, artifact_refs=arch_refs)
+        architect_output = await self._architect.run(
             ArchitectInput(
-                context=ctx,
+                context=arch_ctx,
                 instructions="Produce technical architecture.",
                 feedback=state.feedback,
             )
         )
-        await self._task_planner.run(
+        if architect_output.status == AgentStatus.FAILED:
+            return self._fail_state(
+                state,
+                self._extract_agent_failure(architect_output, "ArchitectAgent failed."),
+            )
+
+        arch_content = self._serialize_architecture(architect_output, state.feedback)
+        if self._session_factory is not None:
+            with session_scope(self._session_factory) as session:
+                arch_art = self._artifact_service.create_artifact(
+                    session,
+                    project_id=state.project_id,
+                    artifact_type=ArtifactType.ARCHITECTURE,
+                    content=arch_content,
+                )
+                state.artifact_ids[ArtifactType.ARCHITECTURE.value] = arch_art.id
+                tp_refs = self._build_context_refs(
+                    session,
+                    state.project_id,
+                    (ArtifactType.REQUIREMENTS, ArtifactType.SPEC, ArtifactType.ARCHITECTURE),
+                )
+        else:
+            arch_art = self._artifact_service.create_artifact(
+                None,
+                project_id=state.project_id,
+                artifact_type=ArtifactType.ARCHITECTURE,
+                content=arch_content,
+            )
+            state.artifact_ids[ArtifactType.ARCHITECTURE.value] = arch_art.id
+            tp_refs = self._build_context_refs(
+                None,
+                state.project_id,
+                (ArtifactType.REQUIREMENTS, ArtifactType.SPEC, ArtifactType.ARCHITECTURE),
+            )
+
+        tp_ctx = AgentContext(project_id=state.project_id, artifact_refs=tp_refs)
+        task_plan_output = await self._task_planner.run(
             TaskPlannerInput(
-                context=ctx,
+                context=tp_ctx,
                 instructions="Decompose into dependency-aware tasks.",
                 feedback=state.feedback,
             )
         )
-        state.stage = WorkflowStage.GATE_TASK_PLAN
+        if task_plan_output.status == AgentStatus.FAILED:
+            return self._fail_state(
+                state,
+                self._extract_agent_failure(task_plan_output, "TaskPlannerAgent failed."),
+            )
+
+        tp_content = self._serialize_task_plan(task_plan_output, state.feedback)
+        if self._session_factory is not None:
+            try:
+                with session_scope(self._session_factory) as session:
+                    tp_art = self._artifact_service.create_artifact(
+                        session,
+                        project_id=state.project_id,
+                        artifact_type=ArtifactType.TASK_PLAN,
+                        content=tp_content,
+                    )
+                    task_ids = self._materialize_tasks(session, state.project_id, task_plan_output)
+                    gate = self._approval_manager.ensure_pending_gate(
+                        session,
+                        project_id=state.project_id,
+                        gate_type=GateType.TASK_PLAN,
+                    )
+                    state.artifact_ids[ArtifactType.TASK_PLAN.value] = tp_art.id
+                    state.active_task_ids = task_ids
+                    state.pending_gate_id = gate.id
+                    state.stage = WorkflowStage.GATE_TASK_PLAN
+                    self._sync_run_status(session, state)
+            except Exception as exc:
+                return self._fail_state(state, str(exc))
+            return state
+
+        tp_art = self._artifact_service.create_artifact(
+            None,
+            project_id=state.project_id,
+            artifact_type=ArtifactType.TASK_PLAN,
+            content=tp_content,
+        )
         gate = self._approval_manager.ensure_pending_gate(
             None,
             project_id=state.project_id,
             gate_type=GateType.TASK_PLAN,
         )
+        state.artifact_ids[ArtifactType.TASK_PLAN.value] = tp_art.id
         state.pending_gate_id = gate.id
+        state.stage = WorkflowStage.GATE_TASK_PLAN
         return state
 
     async def step(self, state: WorkflowState, *, raw_idea: str = "") -> WorkflowState:
