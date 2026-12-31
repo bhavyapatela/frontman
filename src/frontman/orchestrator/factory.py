@@ -1,0 +1,420 @@
+import hashlib
+import json
+import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
+from datetime import UTC, datetime
+from decimal import Decimal
+from types import TracebackType
+from typing import Any
+
+from pydantic import BaseModel, Field
+from sqlalchemy.orm import Session, sessionmaker
+
+from frontman.agents.architect import ArchitectAgent
+from frontman.agents.delivery_coordinator import DeliveryCoordinatorAgent
+from frontman.agents.implementer import ImplementerAgent
+from frontman.agents.planner import PlannerAgent
+from frontman.agents.security_reviewer import SecurityReviewerAgent
+from frontman.agents.task_planner import TaskPlannerAgent
+from frontman.agents.verifier import VerifierAgent
+from frontman.core.config import Settings, load_settings
+from frontman.db.repositories import (
+    ApprovalGateRepository,
+    ArtifactRepository,
+    DeliveryReportRepository,
+    ExecutionLogRepository,
+    ProjectRepository,
+    SecurityAuditLogRepository,
+    TaskRepository,
+    TokenUsageRepository,
+    WorkflowCheckpointRepository,
+    WorkflowRunRepository,
+)
+from frontman.db.session import DatabaseSessionManager, session_scope
+from frontman.llm.budget import BudgetedLLMClient, SQLTokenBudgetStore, TokenBudgetStore
+from frontman.llm.cost import CostEstimator
+from frontman.llm.groq_adapter import GroqAdapter
+from frontman.llm.mock_provider import DeterministicMockProvider
+from frontman.llm.provider import LLMProvider
+from frontman.orchestrator.approvals import ApprovalManager
+from frontman.orchestrator.artifacts import ArtifactService
+from frontman.orchestrator.integrator import IntegrationCoordinator, IntegrationResult
+from frontman.orchestrator.recovery import RecoveryManager
+from frontman.orchestrator.scheduler import TaskScheduler
+from frontman.orchestrator.state import WorkflowStage
+from frontman.orchestrator.workflow import FrontmanWorkflow
+from frontman.security.audit import SecurityAuditService
+from frontman.verification.runner import VerificationRunner
+from frontman.workspace.manager import WorkspaceManager
+from frontman.workspace.runner import CommandRunner
+from frontman.workspace.worktree import GitWorktreeManager
+
+
+class ProjectSummary(BaseModel):
+    id: uuid.UUID
+    name: str
+    repo_path: str
+    lifecycle_stage: str
+    token_budget: int
+    created_at: datetime
+    updated_at: datetime
+
+
+class GateSummary(BaseModel):
+    id: uuid.UUID
+    project_id: uuid.UUID
+    task_id: uuid.UUID | None = None
+    gate_type: str
+    status: str
+    feedback: str | None = None
+    resolved_at: datetime | None = None
+    created_at: datetime
+
+
+class TaskSummary(BaseModel):
+    id: uuid.UUID
+    project_id: uuid.UUID
+    title: str
+    status: str
+    branch_name: str | None = None
+    worktree_path: str | None = None
+    retry_count: int = 0
+    depends_on: list[uuid.UUID] = Field(default_factory=list)
+
+
+class ArtifactSummary(BaseModel):
+    id: uuid.UUID
+    project_id: uuid.UUID
+    type: str
+    version: int
+    checksum: str
+    is_approved: bool
+    integrity_valid: bool | None = None
+    created_at: datetime
+
+
+class LogEntrySummary(BaseModel):
+    id: uuid.UUID
+    project_id: uuid.UUID
+    task_id: uuid.UUID | None = None
+    category: str
+    actor: str
+    action_or_event: str
+    status_or_decision: str
+    severity: str | None = None
+    details: dict[str, Any] = Field(default_factory=dict)
+    created_at: datetime
+
+
+class ProjectInspection(BaseModel):
+    project: ProjectSummary
+    run_id: uuid.UUID | None = None
+    current_stage: str
+    run_status: str | None = None
+    pending_gate_id: uuid.UUID | None = None
+    pending_gates: list[GateSummary] = Field(default_factory=list)
+    task_counts: dict[str, int] = Field(default_factory=dict)
+    total_tasks: int = 0
+    completed_tasks: int = 0
+    artifacts: list[ArtifactSummary] = Field(default_factory=list)
+    total_tokens: int = 0
+    cost_usd: Decimal = Decimal("0.000000")
+    last_error: str | None = None
+
+
+class WorkflowProgress(BaseModel):
+    project_id: uuid.UUID
+    run_id: uuid.UUID | None = None
+    stage: WorkflowStage
+    status: str
+    pending_gate_id: uuid.UUID | None = None
+    active_task_ids: list[uuid.UUID] = Field(default_factory=list)
+    artifact_ids: dict[str, uuid.UUID] = Field(default_factory=dict)
+    high_risk_reason: str | None = None
+    last_error: str | None = None
+
+
+class DeliveryOutcome(BaseModel):
+    project_id: uuid.UUID
+    delivered: bool
+    delivery_report_id: uuid.UUID | None = None
+    artifact_id: uuid.UUID | None = None
+    summary: str
+    total_tasks: int = 0
+    completed_tasks: int = 0
+    total_tokens: int = 0
+    estimated_cost_usd: Decimal = Decimal("0.000000")
+    integration_result: IntegrationResult | None = None
+
+
+class _InMemoryBudgetStore:
+    """Lightweight fallback budget store for unit tests without budget table setup."""
+
+    def reserve(
+        self,
+        *,
+        project_id: uuid.UUID,
+        task_id: uuid.UUID | None,
+        estimated_tokens: int,
+    ) -> uuid.UUID:
+        _ = (project_id, task_id, estimated_tokens)
+        return uuid.uuid4()
+
+    def reconcile(
+        self,
+        *,
+        reservation_id: uuid.UUID,
+        actual_tokens: int,
+        usage_estimated: bool,
+    ) -> None:
+        _ = (reservation_id, actual_tokens, usage_estimated)
+
+    def release(self, *, reservation_id: uuid.UUID) -> None:
+        _ = reservation_id
+
+
+class FactoryOrchestrator:
+    """Local-first factory coordinator uniting persistence, agents, safety, and Git workflows."""
+
+    def __init__(
+        self,
+        *,
+        settings: Settings | None = None,
+        session_manager: DatabaseSessionManager | None = None,
+        session_factory: sessionmaker[Session] | None = None,
+        llm_provider: LLMProvider | None = None,
+        budget_store: TokenBudgetStore | None = None,
+        cost_estimator: CostEstimator | None = None,
+        artifact_service: ArtifactService | None = None,
+        approval_manager: ApprovalManager | None = None,
+        audit_service: SecurityAuditService | None = None,
+        worktree_manager: GitWorktreeManager | None = None,
+        command_runner: CommandRunner | None = None,
+        verification_runner: VerificationRunner | None = None,
+        recovery_manager: RecoveryManager | None = None,
+        integrator: IntegrationCoordinator | None = None,
+        use_mock_llm: bool = False,
+        record_token_usage: bool = True,
+    ) -> None:
+        self._owns_session_manager = False
+        self._session_manager = session_manager
+        if session_factory is not None:
+            self._session_factory = session_factory
+            resolved_settings = settings
+        elif session_manager is not None:
+            self._session_factory = session_manager.session_factory
+            resolved_settings = settings
+        else:
+            resolved_settings = settings or load_settings()
+            self._session_manager = DatabaseSessionManager(resolved_settings.database_url)
+            self._session_factory = self._session_manager.session_factory
+            self._owns_session_manager = True
+
+        self._settings = resolved_settings
+        self._project_repo = ProjectRepository()
+        self._artifact_repo = ArtifactRepository()
+        self._task_repo = TaskRepository()
+        self._gate_repo = ApprovalGateRepository()
+        self._log_repo = ExecutionLogRepository()
+        self._security_log_repo = SecurityAuditLogRepository()
+        self._token_usage_repo = TokenUsageRepository()
+        self._run_repo = WorkflowRunRepository()
+        self._checkpoint_repo = WorkflowCheckpointRepository()
+        self._delivery_repo = DeliveryReportRepository()
+
+        self._cost_estimator = cost_estimator or CostEstimator()
+        self._audit_service = audit_service or SecurityAuditService(
+            repository=self._security_log_repo
+        )
+        self._artifact_service = artifact_service or ArtifactService(repository=self._artifact_repo)
+        self._approval_manager = approval_manager or ApprovalManager(
+            audit_service=self._audit_service,
+            log_repo=self._log_repo,
+        )
+        self._worktree_mgr = worktree_manager or GitWorktreeManager()
+        self._workspace_mgr = WorkspaceManager()
+        self._command_runner = command_runner or CommandRunner()
+        self._verification_runner = verification_runner or VerificationRunner(
+            command_runner=self._command_runner,
+            use_docker_isolation=(
+                resolved_settings.docker_isolation_enabled
+                if resolved_settings is not None
+                else False
+            ),
+        )
+        self._security_reviewer = SecurityReviewerAgent(
+            audit_service=self._audit_service,
+            workspace_manager=self._workspace_mgr,
+        )
+        self._integrator = integrator or IntegrationCoordinator(
+            worktree_mgr=self._worktree_mgr,
+            verifier=self._verification_runner,
+            security_reviewer=self._security_reviewer,
+            approval_manager=self._approval_manager,
+        )
+        self._recovery_manager = recovery_manager or RecoveryManager(
+            worktree_mgr=self._worktree_mgr,
+            project_repo=self._project_repo,
+            task_repo=self._task_repo,
+            run_repo=self._run_repo,
+            checkpoint_repo=self._checkpoint_repo,
+            log_repo=self._log_repo,
+        )
+
+        if llm_provider is not None:
+            provider: LLMProvider = llm_provider
+        elif use_mock_llm or (resolved_settings is not None and resolved_settings.use_mock_llm):
+            provider = DeterministicMockProvider()
+        else:
+            active_settings = resolved_settings or load_settings()
+            provider = GroqAdapter(
+                api_key=active_settings.groq_api_key,
+                default_model=active_settings.groq_default_model,
+                max_retries=active_settings.llm_max_retries,
+                timeout_seconds=active_settings.llm_timeout_seconds,
+                base_backoff_seconds=active_settings.llm_base_backoff_seconds,
+            )
+        self._llm_provider = provider
+
+        resolved_budget_store = budget_store or SQLTokenBudgetStore(self._session_factory)
+        self._budgeted_client = BudgetedLLMClient(
+            provider,
+            resolved_budget_store,
+            cost_estimator=self._cost_estimator,
+            usage_recorder=self._record_token_usage if record_token_usage else None,
+        )
+
+        self._planner = PlannerAgent(self._budgeted_client)
+        self._architect = ArchitectAgent(self._budgeted_client)
+        self._task_planner = TaskPlannerAgent(self._budgeted_client)
+        self._implementer = ImplementerAgent(
+            self._budgeted_client,
+            workspace_manager=self._workspace_mgr,
+            worktree_manager=self._worktree_mgr,
+            command_runner=self._command_runner,
+        )
+        self._verifier = VerifierAgent(self._verification_runner)
+        self._delivery_coordinator = DeliveryCoordinatorAgent(self._budgeted_client)
+
+        default_concurrency = (
+            resolved_settings.max_concurrency if resolved_settings is not None else 4
+        )
+        self._scheduler = TaskScheduler(
+            session_factory=self._session_factory,
+            implementer=self._implementer,
+            verifier=self._verifier,
+            security_reviewer=self._security_reviewer,
+            worktree_manager=self._worktree_mgr,
+            integrator=self._integrator,
+            approval_manager=self._approval_manager,
+            audit_service=self._audit_service,
+            artifact_service=self._artifact_service,
+            task_repo=self._task_repo,
+            log_repo=self._log_repo,
+            max_concurrency=default_concurrency,
+        )
+
+        self._workflow = FrontmanWorkflow(
+            self._planner,
+            self._architect,
+            self._task_planner,
+            session_factory=self._session_factory,
+            artifact_service=self._artifact_service,
+            approval_manager=self._approval_manager,
+            audit_service=self._audit_service,
+            run_repo=self._run_repo,
+            checkpoint_repo=self._checkpoint_repo,
+            task_repo=self._task_repo,
+            project_repo=self._project_repo,
+            log_repo=self._log_repo,
+            scheduler=self._scheduler,
+            integrator=self._integrator,
+            delivery_coordinator=self._delivery_coordinator,
+            security_reviewer=self._security_reviewer,
+        )
+
+    @classmethod
+    def for_testing(
+        cls,
+        *,
+        session_factory: sessionmaker[Session],
+        llm_provider: LLMProvider | None = None,
+        verification_runner: VerificationRunner | None = None,
+        worktree_manager: GitWorktreeManager | None = None,
+        command_runner: CommandRunner | None = None,
+        audit_service: SecurityAuditService | None = None,
+        artifact_service: ArtifactService | None = None,
+        approval_manager: ApprovalManager | None = None,
+        use_budget_store: bool = True,
+        record_token_usage: bool = True,
+    ) -> "FactoryOrchestrator":
+        return cls(
+            session_factory=session_factory,
+            llm_provider=llm_provider or DeterministicMockProvider(),
+            budget_store=None if use_budget_store else _InMemoryBudgetStore(),
+            verification_runner=verification_runner,
+            worktree_manager=worktree_manager,
+            command_runner=command_runner,
+            audit_service=audit_service,
+            artifact_service=artifact_service,
+            approval_manager=approval_manager,
+            use_mock_llm=True,
+            record_token_usage=record_token_usage,
+        )
+
+    @contextmanager
+    def _session(self) -> Iterator[Session]:
+        with session_scope(self._session_factory) as session:
+            yield session
+
+    def _record_token_usage(
+        self,
+        *,
+        project_id: uuid.UUID,
+        task_id: uuid.UUID | None,
+        agent_role: str,
+        provider: str,
+        model: str,
+        prompt_tokens: int,
+        completion_tokens: int,
+        cost_usd: Decimal | None,
+        status: str,
+    ) -> None:
+        with self._session() as session:
+            self._token_usage_repo.record(
+                session,
+                project_id=project_id,
+                task_id=task_id,
+                agent_role=agent_role,
+                provider=provider,
+                model=model,
+                prompt_tokens=prompt_tokens,
+                completion_tokens=completion_tokens,
+                status=status,
+                cost_usd=cost_usd,
+            )
+
+    def close(self) -> None:
+        if self._owns_session_manager and self._session_manager is not None:
+            self._session_manager.dispose()
+
+    def __enter__(self) -> "FactoryOrchestrator":
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_val: BaseException | None,
+        exc_tb: TracebackType | None,
+    ) -> None:
+        self.close()
+
+    @staticmethod
+    def _compute_report_checksum(payload: dict[str, Any]) -> str:
+        canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str)
+        return f"sha256:{hashlib.sha256(canonical.encode('utf-8')).hexdigest()}"
+
+    @staticmethod
+    def _utcnow() -> datetime:
+        return datetime.now(UTC)
