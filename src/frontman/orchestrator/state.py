@@ -1,4 +1,8 @@
+import hashlib
+import json
+from collections.abc import Mapping
 from enum import StrEnum
+from typing import Any
 from uuid import UUID
 
 from pydantic import BaseModel, Field
@@ -37,3 +41,19 @@ class WorkflowState(BaseModel):
     delivery_report_id: UUID | None = None
     last_error: str | None = None
     feedback: str | None = None
+
+    def to_checkpoint_payload(self) -> dict[str, Any]:
+        """Serialize workflow state into a JSON-compatible checkpoint dictionary."""
+        return self.model_dump(mode="json")
+
+    @classmethod
+    def from_checkpoint_payload(cls, payload: Mapping[str, Any]) -> "WorkflowState":
+        """Reconstruct a validated WorkflowState from a checkpoint payload."""
+        return cls.model_validate(dict(payload))
+
+
+def compute_checkpoint_checksum(payload: Mapping[str, Any]) -> str:
+    """Compute canonical SHA-256 checksum for a workflow checkpoint payload."""
+    canonical = json.dumps(dict(payload), sort_keys=True, separators=(",", ":"), default=str)
+    digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    return f"sha256:{digest}"
