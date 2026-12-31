@@ -1,0 +1,25 @@
+name: todo-api
+provider_mode: deterministic_mock
+summary: Build a small JSON API for managing todo items.
+idea: >-
+  Build a small JSON HTTP API for managing todo items. Support creating, listing,
+  completing, and deleting items. Each item has an identifier, title, completion
+  flag, and creation timestamp. Validate titles, return consistent JSON errors,
+  and include automated tests for normal and invalid requests. Keep persistence
+  simple and document how to run the service and tests.
+acceptance_criteria:
+  - Create, list, complete, and delete todo items through JSON HTTP endpoints.
+  - Reject blank or malformed titles with a stable JSON error response.
+  - Persist items across application restarts using the selected local storage.
+  - Include automated tests for each endpoint and validation failure paths.
+  - Document installation, configuration, and test commands.
+verification:
+  required_commands:
+    - pytest -v
+    - ruff check .
+  expected: Both commands exit with status 0.
+approvals:
+  required:
+    - spec_arch
+    - task_plan
+    - final_delivery

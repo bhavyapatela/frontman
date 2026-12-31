@@ -7,6 +7,24 @@ In this agent execution environment:
 
 Per the Honest Sandbox Execution & Verification Policy, no deliverable or commit may be promoted to `RUNTIME_VERIFIED` or `INTEGRATION_VERIFIED` without captured passing execution output. All runtime checks below remain queued for host/CI execution.
 
+## Latest Local Verification Attempt
+
+The following checks were run in the current Windows workspace:
+
+| Command | Result |
+| :--- | :--- |
+| `git rev-list --count HEAD` | `192` commits in the current local history |
+| `ruff check .` | Passed: `All checks passed!` |
+| `ruff format --check .` | Passed: `90 files already formatted` |
+| `.venv\Scripts\python.exe --version` | Blocked: launcher cannot access its configured interpreter |
+| `.venv\Scripts\pytest.exe --version` | Blocked: launcher cannot access the same configured interpreter |
+| `.venv\Scripts\mypy.exe --version` | Blocked: launcher cannot access the same configured interpreter |
+| `.venv\Scripts\frontman.exe --help` | Blocked: launcher cannot access the same configured interpreter |
+| `.venv\Scripts\alembic.exe current` | Blocked: launcher cannot access the same configured interpreter |
+| `docker ps` | Blocked: Docker Desktop engine pipe is unavailable |
+
+`.venv\pyvenv.cfg` identifies a Python 3.13.14 interpreter under the WindowsApps Python alias directory. The alias executable is zero bytes and cannot start. No `py` launcher or alternate Python installation was found in the standard per-user or Program Files locations checked. The existing `.venv` has not been deleted or replaced. PostgreSQL connectivity, migrations, pytest, mypy, CLI runtime, and end-to-end workflows remain unverified. Restore a usable Python installation and a disposable PostgreSQL service before retrying those checks.
+
 ## Pending Runtime Verification Items
 
 | ID | Category | Command / Check | Target Scope | Current Status |
@@ -20,6 +38,6 @@ Per the Honest Sandbox Execution & Verification Policy, no deliverable or commit
 | `VB-007` | Workspace, Isolation & Security Audit Tests | `.venv\Scripts\pytest.exe -v tests/test_workspace_manager.py tests/test_safety_runner.py tests/test_worktree.py tests/test_security_audit.py` | Symlink/secret/binary/size guards, `SafetyPolicy` + `scan_prompt_injection`, `CommandRunner` Popen cleanup, `DockerIsolationRunner`, `GitWorktreeManager`, `SecurityAuditService` | Pending host Python |
 | `VB-008` | Artifacts, Approvals & LangGraph Workflow Tests | `.venv\Scripts\pytest.exe -v tests/test_artifacts.py tests/test_approvals.py tests/test_workflow_langgraph.py tests/test_workflow_e2e.py` | `ArtifactService` SHA-256/versioning/lifecycle, `ApprovalManager` gates & audit logs, `FrontmanStateGraph` LangGraph/fallback parity, checkpoint persistence, `GATE_HIGH_RISK` resume, bounded loops, and E2E workflow | Pending host Python + `pip install langgraph>=0.2.0` |
 | `VB-009` | Verification, Scheduler, Integration & Recovery Tests | `.venv\Scripts\pytest.exe -v tests/test_verification_runner.py tests/test_orchestrator.py tests/test_scheduler.py tests/test_recovery.py` | Expanded `VerificationRunner` (ruff format, evidence payload/checksum, Docker hook, persistence), `claiming` transitions/retry/propagation, serialized `IntegrationCoordinator` (locks, security rollback, delivery gate), `TaskScheduler`, and `RecoveryManager` (`RecoveryPlan`, tampered checkpoint fail-closed) | Pending host Python |
-| `VB-010` | CLI Tests | `.venv\Scripts\pytest.exe -v tests/test_cli.py` | Typer CLI (`--help`, `doctor`, `init`, `approve`) | Pending host Python |
+| `VB-010` | CLI Tests | `.venv\Scripts\pytest.exe -v tests/test_cli.py` | Typer CLI help/version, all 14 command registrations, rejection validation, and UUID validation | Pending host Python |
 | `VB-011` | FactoryOrchestrator E2E & PostgreSQL Integration Tests | `.venv\Scripts\pytest.exe -v tests/test_factory_e2e.py` | Full idea-to-delivery `FactoryOrchestrator` flow (`DeterministicMockProvider`), gate rejection rework, `GATE_HIGH_RISK` pause/resume, crash recovery, and isolated `TEST_DATABASE_URL` integration checks | Pending host Python + isolated `TEST_DATABASE_URL` |
 | `VB-012` | Full Wave 3a Integrated Suite | `.venv\Scripts\pytest.exe -v` | Entire `tests/` suite (25 test modules) with isolated `TEST_DATABASE_URL` and `langgraph>=0.2.0` installed | Pending host Python + Docker PostgreSQL |
