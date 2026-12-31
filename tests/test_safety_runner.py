@@ -1,3 +1,4 @@
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -8,7 +9,10 @@ import pytest
 from frontman.workspace import (
     ApprovalRequiredError,
     CommandDeniedError,
+    CommandExecutionError,
     CommandRunner,
+    DockerIsolationConfig,
+    DockerIsolationRunner,
     PolicyDecision,
     SafetyEvaluation,
     SafetyPolicy,
@@ -220,3 +224,40 @@ def test_command_runner_truncation_audit_and_timeout(
     assert timed_res.stdout == "partial"
     if sys.platform == "win32":
         assert any("taskkill" in c[0] for c in taskkill_calls)
+
+
+def test_docker_isolation_runner_fail_closed_and_command_flags(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    wt = tmp_path / "wt"
+    wt.mkdir()
+
+    disabled_runner = DockerIsolationRunner(DockerIsolationConfig(enabled=False))
+    with pytest.raises(CommandExecutionError, match="disabled"):
+        disabled_runner.run(["pytest", "-q"], worktree_path=wt)
+
+    bad_image_runner = DockerIsolationRunner(
+        DockerIsolationConfig(enabled=True, image="evil/custom:latest")
+    )
+    with pytest.raises(CommandExecutionError, match="allowed_images"):
+        bad_image_runner.run(["pytest", "-q"], worktree_path=wt)
+
+    bad_net_runner = DockerIsolationRunner(
+        DockerIsolationConfig(enabled=True, network_mode="bridge")
+    )
+    with pytest.raises(CommandExecutionError, match="network_mode"):
+        bad_net_runner.run(["pytest", "-q"], worktree_path=wt)
+
+    monkeypatch.setattr(shutil, "which", lambda _name: None)
+    unavail_runner = DockerIsolationRunner(DockerIsolationConfig(enabled=True))
+    with pytest.raises(CommandExecutionError, match="unavailable"):
+        unavail_runner.run(["pytest", "-q"], worktree_path=wt)
+
+    cmd = unavail_runner.build_docker_command(["pytest", "-q"], wt)
+    assert cmd[:6] == ["docker", "run", "--rm", "--network", "none", "-v"]
+    assert f"{wt.resolve()}:/workspace:rw" in cmd
+    assert "python:3.11-slim" in cmd
+    assert cmd[-2:] == ["pytest", "-q"]
+
+    with pytest.raises(CommandDeniedError):
+        unavail_runner.run(["curl", "https://example.com"], worktree_path=wt)
