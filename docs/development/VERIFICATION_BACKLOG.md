@@ -1,5 +1,20 @@
 # FRONTMAN — Verification Backlog
 
+## 2026-12-31 Sprint Execution Update
+
+The configured `.venv` Python launchers remain unusable, but the PostgreSQL 18 pgAdmin Python 3.13 interpreter successfully ran project tests after adding the existing `.venv\Lib\site-packages`, `src`, and repository paths to `sys.path`. No environment was replaced.
+
+| Check | Result |
+| :--- | :--- |
+| `ruff check src tests` | Passed after formatting test import blocks |
+| `ruff format --check src tests` | Passed: 80 files already formatted |
+| Focused CLI, factory, workspace, worktree, and scheduler claiming tests | Passed: 32 passed, 2 skipped |
+| `tests/test_scheduler.py::test_scheduler_escalates_security_findings_and_approval_required` | Failed: expected `GATE_HIGH_RISK` outcome was not returned despite a security finding; investigate scheduler escalation propagation |
+| PostgreSQL integration tests | Not run: no isolated `TEST_DATABASE_URL` is configured |
+| mypy and Alembic migration checks | Not run |
+
+The focused tests were run with `--basetemp=.pytest-work`; generated temporary worktrees were removed after execution. Do not treat the failing scheduler regression or unavailable database checks as verified.
+
 ## Sandbox Execution Constraints
 In this agent execution environment:
 - **Executable:** `.venv\Scripts\ruff.exe` (lint + format check) and `git`.
