@@ -151,6 +151,29 @@ class TaskDiffSummary(BaseModel):
     truncated: bool = False
 
 
+class OverviewActiveRun(BaseModel):
+    project: ProjectSummary
+    stage: str
+    run_status: str
+
+
+class OverviewTotals(BaseModel):
+    projects: int = 0
+    active_projects: int = 0
+    running_workflows: int = 0
+    pending_approvals: int = 0
+    completed_tasks: int = 0
+    failed_tasks: int = 0
+    total_tokens: int = 0
+
+
+class OverviewSummary(BaseModel):
+    totals: OverviewTotals
+    estimated_cost_usd: Decimal = Decimal("0.000000")
+    active_runs: list[OverviewActiveRun] = Field(default_factory=list)
+    projects: list[ProjectSummary] = Field(default_factory=list)
+
+
 class TokenUsageSummary(BaseModel):
     id: uuid.UUID
     project_id: uuid.UUID
@@ -606,6 +629,59 @@ class FactoryOrchestrator:
     def list_projects(self) -> list[ProjectSummary]:
         with self._session() as session:
             return [self._to_project_summary(p) for p in self._project_repo.list_all(session)]
+
+    def get_overview(self) -> OverviewSummary:
+        with self._session() as session:
+            agg = self._project_repo.get_overview_aggregates(session)
+            projects: list[ProjectSummary] = []
+            active_runs: list[OverviewActiveRun] = []
+            active_projects = 0
+            running_workflows = 0
+            pending_approvals = 0
+            completed_tasks = 0
+            failed_tasks = 0
+            total_tokens = 0
+            estimated_cost_usd = Decimal("0.000000")
+
+            for project in agg.projects:
+                summary = self._to_project_summary(project)
+                projects.append(summary)
+                latest_run = agg.latest_runs_by_project.get(project.id)
+                run_status = latest_run.status if latest_run is not None else None
+                current_stage = (
+                    latest_run.current_stage if latest_run is not None else project.lifecycle_stage
+                )
+                if run_status == "running":
+                    running_workflows += 1
+                    active_projects += 1
+                    active_runs.append(
+                        OverviewActiveRun(
+                            project=summary,
+                            stage=current_stage,
+                            run_status=run_status,
+                        )
+                    )
+                pending_approvals += agg.pending_gates_by_project.get(project.id, 0)
+                task_counts = agg.task_counts_by_project.get(project.id, {})
+                completed_tasks += task_counts.get("completed", 0)
+                failed_tasks += task_counts.get("failed", 0)
+                total_tokens += agg.tokens_by_project.get(project.id, 0)
+                estimated_cost_usd += agg.cost_by_project.get(project.id, Decimal("0.000000"))
+
+            return OverviewSummary(
+                totals=OverviewTotals(
+                    projects=len(projects),
+                    active_projects=active_projects,
+                    running_workflows=running_workflows,
+                    pending_approvals=pending_approvals,
+                    completed_tasks=completed_tasks,
+                    failed_tasks=failed_tasks,
+                    total_tokens=total_tokens,
+                ),
+                estimated_cost_usd=estimated_cost_usd,
+                active_runs=active_runs,
+                projects=projects,
+            )
 
     def inspect_project(self, project_id: uuid.UUID) -> ProjectInspection:
         with self._session() as session:
