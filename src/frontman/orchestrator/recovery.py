@@ -1,6 +1,7 @@
 import hmac
 import subprocess
 import uuid
+from collections.abc import Mapping
 from pathlib import Path
 
 from pydantic import BaseModel, Field
@@ -73,7 +74,7 @@ class RecoveryManager:
 
     def _cleanup_integration_worktree(self, repo_root: Path) -> bool:
         integ_wt = (repo_root / ".worktrees" / "_integration").resolve()
-        if not integ_wt.is_dir():
+        if not integ_wt.is_dir() or not (integ_wt / ".git").exists():
             return False
 
         cleaned = False
@@ -187,6 +188,34 @@ class RecoveryManager:
             reason="No recovery action needed.",
         )
 
+    def _mark_corrupted_checkpoint(
+        self,
+        session: Session,
+        *,
+        project_id: uuid.UUID,
+        run_id: uuid.UUID | None,
+        checkpoint_id: uuid.UUID,
+        error: str,
+    ) -> None:
+        self._log_repo.append(
+            session,
+            project_id=project_id,
+            agent_role="recovery_manager",
+            action="checkpoint_payload_corrupted",
+            status="blocked",
+            details={"checkpoint_id": str(checkpoint_id), "error": error},
+        )
+        if run_id is not None:
+            self._run_repo.update_state(
+                session,
+                run_id,
+                current_stage=WorkflowStage.BLOCKED.value,
+                status="blocked",
+                last_error=f"Corrupted workflow checkpoint payload: {error}",
+            )
+        self._project_repo.update_stage(session, project_id, WorkflowStage.BLOCKED.value)
+        session.flush()
+
     def recover_project(
         self,
         session: Session,
@@ -210,6 +239,20 @@ class RecoveryManager:
         restored_state: WorkflowState | None = None
         checkpoint_stage: str | None = None
         if checkpoint is not None:
+            if not isinstance(checkpoint.state_payload, Mapping):
+                self._mark_corrupted_checkpoint(
+                    session,
+                    project_id=project_id,
+                    run_id=run.id if run is not None else None,
+                    checkpoint_id=checkpoint.id,
+                    error="Checkpoint state_payload is not a mapping.",
+                )
+                raise RecoveryError(
+                    "Corrupted workflow checkpoint payload: expected mapping.",
+                    code="CHECKPOINT_CORRUPTED",
+                    context={"project_id": str(project_id), "checkpoint_id": str(checkpoint.id)},
+                )
+
             expected_checksum = compute_checkpoint_checksum(checkpoint.state_payload)
             if not checkpoint.checksum or not hmac.compare_digest(
                 checkpoint.checksum, expected_checksum
@@ -248,27 +291,30 @@ class RecoveryManager:
                     },
                 )
 
-            try:
-                restored_state = WorkflowState.from_checkpoint_payload(checkpoint.state_payload)
-            except (PydanticValidationError, ValueError) as exc:
-                self._log_repo.append(
+            if not checkpoint.state_payload:
+                self._mark_corrupted_checkpoint(
                     session,
                     project_id=project_id,
-                    agent_role="recovery_manager",
-                    action="checkpoint_payload_corrupted",
-                    status="blocked",
-                    details={"checkpoint_id": str(checkpoint.id), "error": str(exc)},
+                    run_id=run.id if run is not None else None,
+                    checkpoint_id=checkpoint.id,
+                    error="Checkpoint state_payload is empty.",
                 )
-                if run is not None:
-                    self._run_repo.update_state(
-                        session,
-                        run.id,
-                        current_stage=WorkflowStage.BLOCKED.value,
-                        status="blocked",
-                        last_error=f"Corrupted workflow checkpoint payload: {exc}",
-                    )
-                self._project_repo.update_stage(session, project_id, WorkflowStage.BLOCKED.value)
-                session.flush()
+                raise RecoveryError(
+                    "Corrupted workflow checkpoint payload: empty payload.",
+                    code="CHECKPOINT_CORRUPTED",
+                    context={"project_id": str(project_id), "checkpoint_id": str(checkpoint.id)},
+                )
+
+            try:
+                restored_state = WorkflowState.from_checkpoint_payload(checkpoint.state_payload)
+            except (PydanticValidationError, ValueError, TypeError) as exc:
+                self._mark_corrupted_checkpoint(
+                    session,
+                    project_id=project_id,
+                    run_id=run.id if run is not None else None,
+                    checkpoint_id=checkpoint.id,
+                    error=str(exc),
+                )
                 raise RecoveryError(
                     f"Corrupted workflow checkpoint payload: {exc}",
                     code="CHECKPOINT_CORRUPTED",
@@ -304,6 +350,9 @@ class RecoveryManager:
                     task.claimed_at = None
                 if action.new_status == "pending":
                     reset_task_ids.append(str(task.id))
+            elif action.new_status == "blocked":
+                task.claimed_by = None
+                task.claimed_at = None
             if action.new_status == "blocked":
                 blocked_task_ids.append(str(task.id))
 

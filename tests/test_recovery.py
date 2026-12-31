@@ -285,3 +285,152 @@ def test_recover_project_fails_closed_on_tampered_checkpoint(tmp_path: Path) -> 
     assert harness.run.status == "blocked"
     assert harness.project.lifecycle_stage == "blocked"
     assert any(log["action"] == "checkpoint_integrity_failed" for log in harness.logs)
+
+
+def test_recover_project_preserves_high_risk_gate_and_blocked_tasks(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _init_repo(repo)
+
+    wt_mgr = GitWorktreeManager()
+    project_id = uuid.uuid4()
+    harness = _RecoveryHarness(project_id, repo)
+
+    high_risk_state = WorkflowState(
+        project_id=project_id,
+        run_id=harness.run.id,
+        raw_idea="Build service",
+        stage=WorkflowStage.GATE_HIGH_RISK,
+        high_risk_reason="Security finding",
+    )
+    payload = high_risk_state.to_checkpoint_payload()
+    harness.checkpoint.stage = WorkflowStage.GATE_HIGH_RISK.value
+    harness.checkpoint.state_payload = payload
+    harness.checkpoint.checksum = compute_checkpoint_checksum(payload)
+
+    t_blocked = Task(
+        id=uuid.uuid4(),
+        project_id=project_id,
+        title="High risk task",
+        description="d",
+        acceptance_criteria="ac",
+        status="blocked",
+        claimed_by="stale-worker",
+    )
+    harness.tasks = [t_blocked]
+
+    rec = RecoveryManager(
+        worktree_mgr=wt_mgr,
+        project_repo=harness.project_repo,
+        task_repo=harness.task_repo,
+        run_repo=harness.run_repo,
+        checkpoint_repo=harness.checkpoint_repo,
+        log_repo=harness.log_repo,
+    )
+    plan = rec.recover_project(harness.session, project_id=project_id, repo_root=repo)
+
+    assert plan.checkpoint_verified is True
+    assert plan.resume_stage == WorkflowStage.GATE_HIGH_RISK
+    assert t_blocked.status == "blocked"
+    assert t_blocked.claimed_by is None
+    assert str(t_blocked.id) in plan.blocked_task_ids
+    assert plan.reset_task_ids == []
+
+
+def test_recover_project_handles_missing_or_incomplete_integration_worktree(
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _init_repo(repo)
+
+    # Create a stale .git-less _integration directory to verify repo_root is untouched
+    stale_integ = repo / ".worktrees" / "_integration"
+    stale_integ.mkdir(parents=True)
+    (repo / "uncommitted.txt").write_text("keep me", encoding="utf-8")
+
+    wt_mgr = GitWorktreeManager()
+    project_id = uuid.uuid4()
+    harness = _RecoveryHarness(project_id, repo)
+
+    t_integ = Task(
+        id=uuid.uuid4(),
+        project_id=project_id,
+        title="Integrating task",
+        description="d",
+        acceptance_criteria="ac",
+        status="integrating",
+    )
+    wt_mgr.create_worktree(repo, str(t_integ.id))
+    harness.tasks = [t_integ]
+
+    rec = RecoveryManager(
+        worktree_mgr=wt_mgr,
+        project_repo=harness.project_repo,
+        task_repo=harness.task_repo,
+        run_repo=harness.run_repo,
+        checkpoint_repo=harness.checkpoint_repo,
+        log_repo=harness.log_repo,
+    )
+    plan = rec.recover_project(harness.session, project_id=project_id, repo_root=repo)
+
+    assert t_integ.status == "verified"
+    assert plan.resume_stage == WorkflowStage.DISPATCH
+    assert (repo / "uncommitted.txt").read_text(encoding="utf-8") == "keep me"
+
+
+@pytest.mark.parametrize(
+    ("bad_payload", "checksum"),
+    [
+        ({}, compute_checkpoint_checksum({})),
+        ({"stage": "init"}, compute_checkpoint_checksum({"stage": "init"})),
+        (None, "sha256:irrelevant"),
+        (["not", "a", "dict"], "sha256:irrelevant"),
+    ],
+)
+def test_recover_project_fails_closed_on_empty_or_corrupt_payload(
+    tmp_path: Path,
+    bad_payload: object,
+    checksum: str,
+) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _init_repo(repo)
+
+    project_id = uuid.uuid4()
+    harness = _RecoveryHarness(project_id, repo)
+    harness.checkpoint.state_payload = bad_payload  # type: ignore[assignment]
+    harness.checkpoint.checksum = checksum
+
+    rec = RecoveryManager(
+        project_repo=harness.project_repo,
+        task_repo=harness.task_repo,
+        run_repo=harness.run_repo,
+        checkpoint_repo=harness.checkpoint_repo,
+        log_repo=harness.log_repo,
+    )
+
+    with pytest.raises(RecoveryError) as exc_corrupt:
+        rec.recover_project(harness.session, project_id=project_id, repo_root=repo)
+
+    assert exc_corrupt.value.code == "CHECKPOINT_CORRUPTED"
+    assert harness.run.status == "blocked"
+    assert harness.project.lifecycle_stage == "blocked"
+    assert any(log["action"] == "checkpoint_payload_corrupted" for log in harness.logs)
+
+
+def test_recover_project_raises_on_missing_project(tmp_path: Path) -> None:
+    project_id = uuid.uuid4()
+    harness = _RecoveryHarness(project_id, tmp_path)
+    rec = RecoveryManager(
+        project_repo=harness.project_repo,
+        task_repo=harness.task_repo,
+        run_repo=harness.run_repo,
+        checkpoint_repo=harness.checkpoint_repo,
+        log_repo=harness.log_repo,
+    )
+
+    with pytest.raises(RecoveryError) as exc_missing:
+        rec.recover_project(harness.session, project_id=uuid.uuid4(), repo_root=tmp_path)
+
+    assert exc_missing.value.code == "PROJECT_NOT_FOUND"
