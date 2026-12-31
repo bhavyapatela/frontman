@@ -78,3 +78,63 @@ def test_safety_blocks_secret_patterns() -> None:
         ev = policy.evaluate_command(["pytest", arg])
         assert ev.decision == PolicyDecision.DENY
         assert ev.category == "secret_protection"
+
+
+def test_safety_blocks_destructive_git_flags() -> None:
+    policy = SafetyPolicy()
+    for cmd in (
+        ["git", "commit", "--amend"],
+        ["git", "branch", "-D", "feature"],
+        ["git", "branch", "-f", "feature"],
+        ["git", "checkout", "-f", "main"],
+        ["git", "switch", "--force", "main"],
+        ["git", "merge", "-f", "feature"],
+        ["git", "commit", "--force", "-m", "msg"],
+    ):
+        ev = policy.evaluate_command(cmd)
+        assert ev.decision == PolicyDecision.DENY
+        assert ev.category == "git_destructive_flag"
+
+    assert (
+        policy.evaluate_command(["git", "commit", "-m", "avoid -D flag"]).decision
+        == PolicyDecision.ALLOW
+    )
+
+
+def test_safety_python_restrictions_and_network_exfiltration() -> None:
+    policy = SafetyPolicy()
+    assert policy.evaluate_command(["pytest", "-q"]).decision == PolicyDecision.ALLOW
+    assert policy.evaluate_command(["python", "-m", "pytest", "-q"]).decision == (
+        PolicyDecision.ALLOW
+    )
+    assert policy.evaluate_command(["python", "-m", "ruff", "check", "."]).decision == (
+        PolicyDecision.ALLOW
+    )
+    assert policy.evaluate_command(["python3", "-m", "mypy", "src/"]).decision == (
+        PolicyDecision.ALLOW
+    )
+
+    for restricted in (
+        ["python", "-c", "print(1)"],
+        ["python3", "-c", "import os"],
+        ["python", "-m", "http.server", "8000"],
+        ["python3", "-m", "webbrowser"],
+    ):
+        ev = policy.evaluate_command(restricted)
+        assert ev.decision == PolicyDecision.DENY
+        assert ev.category == "python_restricted"
+
+    for exfil in (
+        ["curl", "https://example.com"],
+        ["wget", "https://example.com"],
+        ["nc", "127.0.0.1", "9000"],
+        ["ncat", "127.0.0.1", "9000"],
+        ["ssh", "user@host"],
+        ["scp", "a", "user@host:b"],
+        ["ftp", "example.com"],
+        ["iwr", "https://example.com"],
+        ["invoke-webrequest", "https://example.com"],
+    ):
+        ev = policy.evaluate_command(exfil)
+        assert ev.decision == PolicyDecision.DENY
+        assert ev.category == "network_exfiltration"
