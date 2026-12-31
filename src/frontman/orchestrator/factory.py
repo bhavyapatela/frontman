@@ -44,6 +44,7 @@ from frontman.db.repositories import (
 )
 from frontman.db.session import DatabaseSessionManager, session_scope
 from frontman.llm.budget import BudgetedLLMClient, SQLTokenBudgetStore, TokenBudgetStore
+from frontman.llm.circuit_breaker import CircuitBreaker
 from frontman.llm.cost import CostEstimator
 from frontman.llm.groq_adapter import GroqAdapter
 from frontman.llm.mock_provider import DeterministicMockProvider
@@ -226,6 +227,7 @@ class FactoryOrchestrator:
         verification_runner: VerificationRunner | None = None,
         recovery_manager: RecoveryManager | None = None,
         integrator: IntegrationCoordinator | None = None,
+        circuit_breaker: CircuitBreaker | None = None,
         use_mock_llm: bool = False,
         record_token_usage: bool = True,
     ) -> None:
@@ -296,18 +298,23 @@ class FactoryOrchestrator:
 
         if llm_provider is not None:
             provider: LLMProvider = llm_provider
+            resolved_circuit_breaker = circuit_breaker
         elif use_mock_llm or (resolved_settings is not None and resolved_settings.use_mock_llm):
             provider = DeterministicMockProvider()
+            resolved_circuit_breaker = circuit_breaker
         else:
             active_settings = resolved_settings or load_settings()
+            resolved_circuit_breaker = circuit_breaker or CircuitBreaker(provider_name="groq")
             provider = GroqAdapter(
                 api_key=active_settings.groq_api_key,
                 default_model=active_settings.groq_default_model,
                 max_retries=active_settings.llm_max_retries,
                 timeout_seconds=active_settings.llm_timeout_seconds,
                 base_backoff_seconds=active_settings.llm_base_backoff_seconds,
+                circuit_breaker=None,
             )
         self._llm_provider = provider
+        self._circuit_breaker = resolved_circuit_breaker
 
         resolved_budget_store = budget_store or SQLTokenBudgetStore(self._session_factory)
         self._budgeted_client = BudgetedLLMClient(
@@ -315,6 +322,7 @@ class FactoryOrchestrator:
             resolved_budget_store,
             cost_estimator=self._cost_estimator,
             usage_recorder=self._record_token_usage if record_token_usage else None,
+            circuit_breaker=self._circuit_breaker,
         )
 
         self._planner = PlannerAgent(self._budgeted_client)
@@ -378,6 +386,7 @@ class FactoryOrchestrator:
         audit_service: SecurityAuditService | None = None,
         artifact_service: ArtifactService | None = None,
         approval_manager: ApprovalManager | None = None,
+        circuit_breaker: CircuitBreaker | None = None,
         use_budget_store: bool = True,
         record_token_usage: bool = True,
     ) -> "FactoryOrchestrator":
@@ -391,9 +400,27 @@ class FactoryOrchestrator:
             audit_service=audit_service,
             artifact_service=artifact_service,
             approval_manager=approval_manager,
+            circuit_breaker=circuit_breaker,
             use_mock_llm=True,
             record_token_usage=record_token_usage,
         )
+
+    def circuit_breaker_status(self) -> dict[str, Any]:
+        if self._circuit_breaker is None:
+            return {
+                "enabled": False,
+                "state": "disabled",
+                "failure_count": 0,
+                "failure_threshold": None,
+                "recovery_timeout_seconds": None,
+            }
+        return {
+            "enabled": True,
+            "state": self._circuit_breaker.state.value,
+            "failure_count": self._circuit_breaker.failure_count,
+            "failure_threshold": self._circuit_breaker.failure_threshold,
+            "recovery_timeout_seconds": self._circuit_breaker.recovery_timeout_seconds,
+        }
 
     @contextmanager
     def _session(self) -> Iterator[Session]:
