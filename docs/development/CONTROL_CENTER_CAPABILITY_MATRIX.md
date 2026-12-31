@@ -1,45 +1,35 @@
 # FRONTMAN Control Center Capability Matrix
 
-## Existing foundation
+The Control Center is an optional local browser client over the existing `FactoryOrchestrator` and PostgreSQL records. It does not own workflow state or a second database. The current frontend includes dashboard, project, task, approval, activity, security, usage, recovery, and delivery views.
 
-FRONTMAN currently exposes project and workflow operations through `FactoryOrchestrator` and the Typer CLI. The database already persists projects, workflow runs and checkpoints, tasks, approval gates, artifacts, execution logs, token usage, security audit logs, and delivery reports. There is no HTTP service, browser client, user or role model, event stream, or persisted agent registry.
-
-The Control Center must call the existing orchestrator for workflow changes and read persisted records for observability. It must not create a second store or infer successful stages from UI actions.
-
-The first API adapter slice now exists in `src/frontman/api/app.py`: it provides loopback service routes for overview, projects, idea submission, workflow runs, tasks, approvals, artifacts, token-usage records, logs, recovery, and delivery. Token-usage results are read from persisted `TokenUsage` rows and can support a real historical chart. The optional `.[web]` dependencies could not be installed in the current environment because package-index DNS/network access is unavailable, so HTTP runtime verification is pending.
+The API adapter is in `src/frontman/api/app.py`; route payloads and operational limits are documented in [API_REFERENCE.md](API_REFERENCE.md). The service binds to loopback and has no user or role authentication. The frontend polls persisted state; it does not show inferred agent activity.
 
 ## Capability matrix
 
-| Control Center feature | Existing backend support | HTTP/API support before Control Center | Additional work |
+| Feature | Persisted backend support | API and frontend status | Remaining gap |
 | --- | --- | --- | --- |
-| Dashboard counts and project health | Project listing and per-project inspection expose lifecycle, run status, task counts, pending approvals, tokens, costs, and last error | None | Add aggregated read endpoint; all metrics must be derived from returned persisted project records |
-| Project create/list/inspect | `create_project`, `list_projects`, `inspect_project` | None | Add HTTP routes and input validation; browser-side search can filter the real project list |
-| Submit idea and run workflow | `submit_idea`, `run_project` | None | Add mutation routes; workflow remains in Python backend |
-| Pipeline stages | Current persisted workflow stage, run status, checkpoints, artifacts, approval gates | None | Expose current state and checkpoint-backed stage history; do not synthesize stage completion |
-| Tasks and parallel workers | Task records include state, claim, branch, worktree, retries, and dependencies | None | Add read endpoint; an agent registry and live worker event feed do not exist |
-| Approvals | `list_approvals`, `resolve_approval`; pending state is persisted | None | Add list and resolve routes with server-side gate validation |
-| Executions and activity | `list_logs` reads execution logs; security audit logs are also persisted | None | Add execution and security read endpoints; current schema has no event publisher or SSE channel |
-| Verification | Verification runs through `VerificationRunner`; outcome/evidence is available through execution details and artifacts | None | Inspect persisted evidence shape and expose it without inventing verification rows |
-| Security | `list_logs(..., security=True)` reads persisted security audit logs | None | Add read endpoint and expose severity, decision, reason, and recorded details |
-| Artifacts | `list_artifacts` returns metadata and can verify checksums | None | Add list route; artifact content retrieval needs a dedicated orchestrator method before the UI can show contents |
-| Costs and usage | Project inspection exposes total tokens and estimated cost; `TokenUsage` persists provider/model and counts | `GET /api/projects/{project_id}/usage` returns a bounded latest-record slice | The overview charts daily token counts from actual usage rows. Cost totals are exposed; cost history is not charted because individual persisted costs may be null |
-| Recovery and delivery | `recover_project`, `deliver_project` | None | Add explicit mutation routes and report actual outcomes |
-| Authentication and permissions | No user, role, or authorization model exists | None | Initial service must bind to loopback and be documented as single-user local control; do not imply multi-user authorization |
-| Live updates | Persisted runs, logs, and checkpoints exist; no event publisher exists | None | Start with polling; add SSE only after defining a durable event source |
+| Dashboard counts and project health | Project inspection includes workflow state, task counts, pending gates, token totals, cost estimate, and last error. | `GET /api/overview`; dashboard reads these values and charts token usage returned by the usage API. | Overview currently inspects each project; large registries may need a database aggregation query. Usage is a bounded latest-record window, not a complete ledger. |
+| Project create, list, and inspect | `create_project`, `list_projects`, and `inspect_project`. | `GET/POST /api/projects` and `GET /api/projects/{id}`; browser lists, creates, and opens projects. | No server-side project search or pagination. |
+| Idea submission and workflow run | `submit_idea` and `run_project`. | `POST /api/projects/{id}/ideas` and `/run`; browser can submit and run workflows. | Run requests can take time while tasks execute; there is no asynchronous job or event stream. |
+| Pipeline stages | Persisted current stage, run status, checkpoints, artifacts, and gates. | Project detail displays current workflow stage and status. | No dedicated stage-history or stage-duration API. Do not infer completed stages from UI actions. |
+| Tasks and workers | Task records include status, claim, branch, worktree, retries, and dependencies. | `GET /api/projects/{id}/tasks`; project view shows persisted task state. | No persisted agent registry, live worker presence, worktree diff, or event feed. |
+| Approvals | Approval gates and decisions are persisted. | `GET /api/projects/{id}/approvals` and `POST /api/approvals/{gate_id}/decision`; browser can review and resolve gates. | No role-based authorization; anyone able to reach the local service can call its mutation routes. |
+| Execution and activity | Execution logs and security audit logs are persisted. | `GET /api/projects/{id}/logs`; browser displays execution and security records. | No SSE/WebSocket publisher; views poll. |
+| Verification | `VerificationRunner` produces execution evidence and artifacts. | Available through persisted task/log/artifact metadata surfaced in project details. | No dedicated verification endpoint or purpose-built evidence view. |
+| Security | Security audit records are persisted and readable through `list_logs(..., security=True)`. | Logs route supports `security=true`; browser displays security records. | No dedicated filtering or export API beyond the current log query. |
+| Artifacts | Artifact metadata is persisted; service can verify checksums. | `GET /api/projects/{id}/artifacts`; browser shows metadata and verification state. | No artifact-content download endpoint. |
+| Costs and usage | Project inspection exposes token totals and estimated cost; `TokenUsage` persists provider, model, and token counts. | Project usage route returns a bounded latest-record slice; dashboard charts token counts from those real records. | No historical cost chart; individual record costs may be absent. The chart must communicate its limited window. |
+| Recovery and delivery | `recover_project` and `deliver_project`. | POST recovery and delivery routes; browser exposes both actions and displays persisted results. | No background job/event channel for long-running actions. |
+| Authentication and permissions | No user, role, or authorization model. | API binds to loopback and permits configured local browser origins. | Keep it local and single-user. CORS is not authentication; do not expose the service on a network. |
 
-## API design constraints
+## Design constraints
 
-- The HTTP layer is an adapter around `FactoryOrchestrator`, not a second workflow implementation.
-- Read endpoints serialize the existing Pydantic summary models and persisted log records.
-- Mutations are limited to the orchestrator's existing project, idea, run, approval, recovery, and delivery operations.
-- The service must default to loopback binding. It must not claim to provide multi-user access control.
-- The first dashboard release uses polling against persisted state. No synthetic agent activity, token series, or stage-duration values are allowed.
-- Keep the CLI usable independently of the optional web service and its dependencies.
+- Keep the HTTP layer as an adapter around `FactoryOrchestrator`, not a second workflow implementation.
+- Derive status and metrics from persisted backend records. Do not synthesize worker activity, stage completion, token series, or durations.
+- Keep the CLI usable without optional web dependencies.
+- Add event streaming only after a reliable event source is defined.
+- Treat API and frontend runtime verification separately from static checks. The verification backlog records current evidence and unavailable checks.
 
-## Initial delivery order
+## Delivery status
 
-1. Add and verify the capability-focused HTTP API adapter.
-2. Add a separate Next.js application that reads those endpoints and handles loading, empty, and error states.
-3. Add dashboard and project views backed by actual API responses.
-4. Expand pipeline, approvals, task, execution, security, artifact, recovery, and usage views as their API support is verified.
-5. Add SSE only when a reliable persisted event source is available.
+The loopback API, persisted token-usage route, and data-backed Next.js dashboard are implemented. Remaining work includes dedicated stage history and verification views, artifact content access, scalable overview aggregation, authorization for any non-local deployment, and live events. See [VERIFICATION_BACKLOG.md](VERIFICATION_BACKLOG.md) for runtime evidence and outstanding verification.
