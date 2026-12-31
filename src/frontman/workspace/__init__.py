@@ -1,3 +1,4 @@
+from frontman.workspace.docker_isolation import DockerIsolationConfig, DockerIsolationRunner
 from frontman.workspace.manager import (
     WorkspaceBoundaryError,
     WorkspaceError,
@@ -12,7 +13,12 @@ from frontman.workspace.runner import (
     CommandResult,
     CommandRunner,
 )
-from frontman.workspace.safety import PolicyDecision, SafetyEvaluation, SafetyPolicy
+from frontman.workspace.safety import (
+    PolicyDecision,
+    SafetyEvaluation,
+    SafetyPolicy,
+    scan_prompt_injection,
+)
 from frontman.workspace.worktree import GitWorktreeManager, WorktreeError, WorktreeInfo
 
 __all__ = [
@@ -21,6 +27,8 @@ __all__ = [
     "CommandExecutionError",
     "CommandResult",
     "CommandRunner",
+    "DockerIsolationConfig",
+    "DockerIsolationRunner",
     "GitWorktreeManager",
     "PolicyDecision",
     "SafetyEvaluation",
@@ -32,4 +40,5 @@ __all__ = [
     "WorkspaceNotFoundError",
     "WorktreeError",
     "WorktreeInfo",
+    "scan_prompt_injection",
 ]
