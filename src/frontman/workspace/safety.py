@@ -21,7 +21,9 @@ _ALLOWED_GIT_SUBCOMMANDS = frozenset(
 )
 _APPROVAL_GIT_SUBCOMMANDS = frozenset({"merge", "checkout", "switch"})
 _DENIED_GIT_SUBCOMMANDS = frozenset({"push", "reset", "clean", "rebase"})
+_FORCE_FLAG_GIT_SUBCOMMANDS = frozenset({"branch", "checkout", "switch", "merge", "commit"})
 _ALLOWED_BINARIES = frozenset({"pytest", "ruff", "mypy", "python", "python3"})
+_ALLOWED_PYTHON_MODULES = frozenset({"pytest", "ruff", "mypy"})
 _APPROVAL_BINARIES = frozenset({"alembic", "pip", "pip3", "uv", "npm", "pnpm"})
 _NETWORK_EXFIL_BINARIES = frozenset(
     {"curl", "wget", "nc", "ncat", "ssh", "scp", "ftp", "iwr", "invoke-webrequest"}
@@ -68,6 +70,112 @@ def _contains_secret_pattern(arg: str) -> str | None:
         if any(fnmatch.fnmatch(part, pattern) for pattern in _SECRET_PATTERNS):
             return part
     return None
+
+
+def _evaluate_git_command(command: list[str]) -> SafetyEvaluation:
+    sub = command[1].lower() if len(command) > 1 else ""
+    if sub in _DENIED_GIT_SUBCOMMANDS:
+        return SafetyEvaluation(
+            decision=PolicyDecision.DENY,
+            reason=f"Git subcommand '{sub}' is blocked.",
+            category="git_restriction",
+        )
+
+    skip_next = False
+    for arg in command[2:]:
+        if skip_next:
+            skip_next = False
+            continue
+        if arg in {"-m", "--message", "-F", "--file"}:
+            skip_next = True
+            continue
+        if arg == "--":
+            break
+        if arg in {"--amend", "--force", "--force-with-lease"}:
+            return SafetyEvaluation(
+                decision=PolicyDecision.DENY,
+                reason=f"Destructive git flag '{arg}' is blocked.",
+                category="git_destructive_flag",
+            )
+        if arg.startswith("-") and not arg.startswith("--"):
+            short_flags = arg[1:]
+            if "D" in short_flags:
+                return SafetyEvaluation(
+                    decision=PolicyDecision.DENY,
+                    reason=f"Destructive git flag '{arg}' is blocked.",
+                    category="git_destructive_flag",
+                )
+            if "f" in short_flags and sub in _FORCE_FLAG_GIT_SUBCOMMANDS:
+                return SafetyEvaluation(
+                    decision=PolicyDecision.DENY,
+                    reason=f"Force flag '{arg}' on 'git {sub}' is blocked.",
+                    category="git_destructive_flag",
+                )
+
+    if sub in _APPROVAL_GIT_SUBCOMMANDS:
+        return SafetyEvaluation(
+            decision=PolicyDecision.REQUIRE_APPROVAL,
+            reason=f"Git subcommand '{sub}' requires approval.",
+            category="git_approval",
+        )
+    if sub in _ALLOWED_GIT_SUBCOMMANDS:
+        return SafetyEvaluation(
+            decision=PolicyDecision.ALLOW,
+            reason=f"Git subcommand '{sub}' is permitted.",
+            category="git_read_or_local",
+        )
+    return SafetyEvaluation(
+        decision=PolicyDecision.DENY,
+        reason=f"Unknown git subcommand '{sub}' denied by default.",
+        category="git_unknown",
+    )
+
+
+def _evaluate_python_command(binary: str, command: list[str]) -> SafetyEvaluation:
+    args = command[1:]
+    idx = 0
+    while idx < len(args):
+        arg = args[idx]
+        if arg == "--":
+            break
+        if arg in {"-c", "--command"} or (
+            arg.startswith("-") and not arg.startswith("--") and "c" in arg[1:]
+        ):
+            return SafetyEvaluation(
+                decision=PolicyDecision.DENY,
+                reason=f"Inline Python execution flag '{arg}' is blocked.",
+                category="python_restricted",
+            )
+        if arg == "-m" or (arg.startswith("-m") and len(arg) > 2):
+            module = arg[2:] if len(arg) > 2 else (args[idx + 1] if idx + 1 < len(args) else "")
+            module_lower = module.lower()
+            if module_lower in _ALLOWED_PYTHON_MODULES:
+                return SafetyEvaluation(
+                    decision=PolicyDecision.ALLOW,
+                    reason=f"Python verification module '{module_lower}' is permitted.",
+                    category="verification",
+                )
+            if module_lower in _APPROVAL_BINARIES:
+                return SafetyEvaluation(
+                    decision=PolicyDecision.REQUIRE_APPROVAL,
+                    reason=f"Python module '{module_lower}' requires human approval.",
+                    category="high_risk_op",
+                )
+            return SafetyEvaluation(
+                decision=PolicyDecision.DENY,
+                reason=f"Python module '{module or '<missing>'}' is blocked.",
+                category="python_restricted",
+            )
+        if not arg.startswith("-"):
+            # Script path reached; stop scanning interpreter flags
+            break
+        idx += 1
+
+    return SafetyEvaluation(
+        decision=PolicyDecision.ALLOW,
+        reason=f"Verification/Python command '{binary}' is permitted.",
+        category="verification",
+    )
 
 
 class SafetyPolicy:
@@ -121,30 +229,10 @@ class SafetyPolicy:
             )
 
         if binary == "git":
-            sub = command[1].lower() if len(command) > 1 else ""
-            if sub in _DENIED_GIT_SUBCOMMANDS:
-                return SafetyEvaluation(
-                    decision=PolicyDecision.DENY,
-                    reason=f"Git subcommand '{sub}' is blocked.",
-                    category="git_restriction",
-                )
-            if sub in _APPROVAL_GIT_SUBCOMMANDS:
-                return SafetyEvaluation(
-                    decision=PolicyDecision.REQUIRE_APPROVAL,
-                    reason=f"Git subcommand '{sub}' requires approval.",
-                    category="git_approval",
-                )
-            if sub in _ALLOWED_GIT_SUBCOMMANDS:
-                return SafetyEvaluation(
-                    decision=PolicyDecision.ALLOW,
-                    reason=f"Git subcommand '{sub}' is permitted.",
-                    category="git_read_or_local",
-                )
-            return SafetyEvaluation(
-                decision=PolicyDecision.DENY,
-                reason=f"Unknown git subcommand '{sub}' denied by default.",
-                category="git_unknown",
-            )
+            return _evaluate_git_command(command)
+
+        if binary in {"python", "python3"}:
+            return _evaluate_python_command(binary, command)
 
         if binary in _APPROVAL_BINARIES:
             return SafetyEvaluation(
