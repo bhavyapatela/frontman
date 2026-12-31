@@ -63,6 +63,7 @@ class Project(Base):
     workflow_checkpoints: Mapped[list["WorkflowCheckpoint"]] = relationship(
         back_populates="project"
     )
+    security_audit_logs: Mapped[list["SecurityAuditLog"]] = relationship(back_populates="project")
 
 
 class Artifact(Base):
@@ -254,3 +255,27 @@ class WorkflowCheckpoint(Base):
 
     run: Mapped["WorkflowRun"] = relationship(back_populates="checkpoints")
     project: Mapped["Project"] = relationship(back_populates="workflow_checkpoints")
+
+
+class SecurityAuditLog(Base):
+    __tablename__ = "security_audit_logs"
+    __table_args__ = (Index("ix_security_audit_project_created", "project_id", "created_at"),)
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    project_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("projects.id", ondelete="RESTRICT"), nullable=False
+    )
+    task_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("tasks.id", ondelete="RESTRICT"), nullable=True
+    )
+    event_type: Mapped[str] = mapped_column(String(64), nullable=False)
+    severity: Mapped[str] = mapped_column(String(32), nullable=False)
+    actor: Mapped[str] = mapped_column(String(64), nullable=False)
+    decision: Mapped[str] = mapped_column(String(32), nullable=False)
+    reason: Mapped[str] = mapped_column(Text, nullable=False)
+    details: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, default=dict)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    project: Mapped["Project"] = relationship(back_populates="security_audit_logs")
