@@ -43,6 +43,21 @@ def factory_dependency(request: Request) -> Iterator[FactoryOrchestrator]:
 FactoryDependency: TypeAlias = Annotated[FactoryOrchestrator, Depends(factory_dependency)]
 
 
+def _call_factory_method(
+    factory: FactoryOrchestrator,
+    method_name: str,
+    *args: Any,
+    **kwargs: Any,
+) -> Any:
+    method = getattr(factory, method_name, None)
+    if not callable(method):
+        raise HTTPException(
+            status_code=501,
+            detail=f"FactoryOrchestrator.{method_name} is not available",
+        )
+    return method(*args, **kwargs)
+
+
 def create_app(*, settings: Settings | None = None) -> FastAPI:
     app = FastAPI(
         title="FRONTMAN Control Center API",
@@ -180,6 +195,51 @@ def create_app(*, settings: Settings | None = None) -> FastAPI:
         verify_checksums: bool = False,
     ) -> Any:
         return factory.list_artifacts(project_id, verify_checksums=verify_checksums)
+
+    @app.get("/api/projects/{project_id}/artifacts/{artifact_id}")
+    def get_artifact(
+        project_id: UUID,
+        artifact_id: UUID,
+        factory: FactoryDependency,
+        verify_checksum: bool = True,
+    ) -> Any:
+        return _call_factory_method(
+            factory,
+            "get_artifact",
+            project_id,
+            artifact_id,
+            verify_checksum=verify_checksum,
+        )
+
+    @app.get("/api/projects/{project_id}/checkpoints")
+    def list_checkpoints(
+        project_id: UUID,
+        factory: FactoryDependency,
+        limit: Annotated[int, Query(ge=1, le=1000)] = 100,
+    ) -> Any:
+        return _call_factory_method(factory, "list_checkpoints", project_id, limit=limit)
+
+    @app.get("/api/projects/{project_id}/verification")
+    def list_verification_evidence(
+        project_id: UUID,
+        factory: FactoryDependency,
+    ) -> Any:
+        return _call_factory_method(factory, "list_verification_evidence", project_id)
+
+    @app.get("/api/projects/{project_id}/tasks/{task_id}/diff")
+    def get_task_diff(
+        project_id: UUID,
+        task_id: UUID,
+        factory: FactoryDependency,
+        base_branch: Annotated[str, Query(min_length=1)] = "frontman/integration",
+    ) -> Any:
+        return _call_factory_method(
+            factory,
+            "get_task_diff",
+            project_id,
+            task_id,
+            base_branch=base_branch,
+        )
 
     @app.get("/api/projects/{project_id}/usage")
     def list_usage(
