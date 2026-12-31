@@ -1,6 +1,7 @@
 from decimal import Decimal
 
 import pytest
+from pydantic import BaseModel, Field
 
 from frontman.llm import (
     CircuitBreaker,
@@ -8,7 +9,15 @@ from frontman.llm import (
     CircuitState,
     CostEstimate,
     CostEstimator,
+    DeterministicMockProvider,
+    LLMInvalidResponseError,
+    LLMMessage,
+    LLMRequest,
+    MessageRole,
     ModelPricing,
+    complete_with_repair,
+    extract_json_payload,
+    validate_structured_output,
 )
 
 
@@ -115,3 +124,50 @@ async def test_circuit_breaker_transitions_and_cooldown_probe() -> None:
     assert await breaker.call(succeed) == "ok"
     assert breaker.state == CircuitState.CLOSED
     assert breaker.failure_count == 0
+
+
+class _StructuredSample(BaseModel):
+    title: str = Field(min_length=1)
+    count: int = Field(gt=0)
+
+
+def test_extract_json_payload_handles_fences_and_surrounding_prose() -> None:
+    fenced = 'Sure! Here is the JSON:\n```json\n{"title": "hello } world", "count": 2}\n```\nDone.'
+    assert extract_json_payload(fenced) == '{"title": "hello } world", "count": 2}'
+
+    prose = 'Output follows: [{"a": 1}, {"a": 2}] -- end.'
+    assert extract_json_payload(prose) == '[{"a": 1}, {"a": 2}]'
+
+    parsed = validate_structured_output(fenced, _StructuredSample, provider="mock")
+    assert parsed.title == "hello } world"
+    assert parsed.count == 2
+
+
+@pytest.mark.asyncio
+async def test_complete_with_repair_recovers_and_bounds_retries() -> None:
+    provider = DeterministicMockProvider(
+        responses=[
+            '{"title": "", "count": -1}',
+            '```json\n{"title": "repaired", "count": 3}\n```',
+        ]
+    )
+    req = LLMRequest(
+        messages=[LLMMessage(role=MessageRole.USER, content="generate sample")],
+        response_schema=_StructuredSample,
+    )
+
+    repaired = await complete_with_repair(provider, req, max_repairs=1)
+    assert isinstance(repaired.parsed, _StructuredSample)
+    assert repaired.parsed.title == "repaired"
+    assert repaired.parsed.count == 3
+    assert len(provider.requests) == 2
+    assert "Validation" in provider.requests[1].messages[-1].content or (
+        "validation" in provider.requests[1].messages[-1].content
+    )
+
+    exhausted_provider = DeterministicMockProvider(
+        responses=["bad json", "still bad json", '{"title": "never reached", "count": 1}']
+    )
+    with pytest.raises(LLMInvalidResponseError):
+        await complete_with_repair(exhausted_provider, req, max_repairs=1)
+    assert len(exhausted_provider.requests) == 2
