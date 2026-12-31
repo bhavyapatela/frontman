@@ -1,12 +1,21 @@
 import hashlib
 import json
+import uuid
 from pathlib import Path
 from typing import Any
 
 from pydantic import BaseModel, Field
+from sqlalchemy.orm import Session
 
-from frontman.agents.contracts import VerificationDecision
-from frontman.workspace.runner import CommandRunner
+from frontman.agents.contracts import ArtifactType, VerificationDecision
+from frontman.db.models import Artifact
+from frontman.orchestrator.artifacts import ArtifactRecord, ArtifactService
+from frontman.workspace.docker_isolation import DockerIsolationConfig, DockerIsolationRunner
+from frontman.workspace.runner import (
+    ApprovalRequiredError,
+    CommandExecutionError,
+    CommandRunner,
+)
 
 
 class CheckResult(BaseModel):
@@ -27,8 +36,16 @@ class VerificationReport(BaseModel):
 
 
 class VerificationRunner:
-    def __init__(self, command_runner: CommandRunner | None = None) -> None:
+    def __init__(
+        self,
+        command_runner: CommandRunner | None = None,
+        *,
+        docker_runner: DockerIsolationRunner | None = None,
+        use_docker_isolation: bool = False,
+    ) -> None:
         self._runner = command_runner or CommandRunner()
+        self._docker_runner = docker_runner
+        self._use_docker_isolation = use_docker_isolation
 
     def run(self, worktree_path: Path) -> VerificationReport:
         checks: list[CheckResult] = []
@@ -92,7 +109,25 @@ class VerificationRunner:
         )
 
     def _run_check(self, name: str, command: list[str], cwd: Path) -> CheckResult:
-        res = self._runner.run(command, cwd=cwd)
+        if self._use_docker_isolation:
+            docker_runner = self._docker_runner or DockerIsolationRunner(
+                config=DockerIsolationConfig(enabled=True)
+            )
+            try:
+                res = docker_runner.run(command, worktree_path=cwd)
+            except ApprovalRequiredError:
+                raise
+            except CommandExecutionError as exc:
+                return CheckResult(
+                    name=name,
+                    status="failed",
+                    returncode=None,
+                    output=str(exc)[:2000],
+                    command=list(command),
+                )
+        else:
+            res = self._runner.run(command, cwd=cwd)
+
         status = "passed" if (not res.timed_out and res.returncode == 0) else "failed"
         combined = (res.stdout + "\n" + res.stderr).strip()
         return CheckResult(
@@ -102,3 +137,19 @@ class VerificationRunner:
             output=combined[:2000],
             command=list(command),
         )
+
+
+def persist_evidence(
+    session: Session | None,
+    project_id: uuid.UUID,
+    artifact_service: ArtifactService,
+    report: VerificationReport,
+) -> Artifact | ArtifactRecord:
+    """Persist a ``VerificationReport`` as a checksummed ``VERIFICATION_EVIDENCE`` artifact."""
+    serialized = json.dumps(report.model_dump(mode="json"), indent=2, sort_keys=True)
+    return artifact_service.create_artifact(
+        session,
+        project_id=project_id,
+        artifact_type=ArtifactType.VERIFICATION_EVIDENCE,
+        content=serialized,
+    )
