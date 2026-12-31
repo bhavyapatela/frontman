@@ -84,7 +84,9 @@ def doctor() -> None:
     settings = _settings()
     try:
         with DatabaseSessionManager(settings.database_url) as manager:
-            manager.ping()
+            if not manager.ping():
+                typer.echo("Database: unavailable", err=True)
+                raise typer.Exit(1)
     except FrontmanError as exc:
         typer.echo(f"Database: unavailable [{exc.code}]", err=True)
         raise typer.Exit(1) from exc
