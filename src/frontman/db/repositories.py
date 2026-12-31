@@ -1,4 +1,5 @@
 import uuid
+from datetime import datetime
 from decimal import Decimal
 from typing import Any
 
@@ -15,6 +16,8 @@ from frontman.db.models import (
     SecurityAuditLog,
     Task,
     TokenUsage,
+    WorkflowCheckpoint,
+    WorkflowRun,
 )
 
 
@@ -467,4 +470,147 @@ class SecurityAuditLogRepository:
         stmt = stmt.order_by(SecurityAuditLog.created_at.asc())
         if limit is not None:
             stmt = stmt.limit(limit)
+        return list(session.scalars(stmt))
+
+
+class WorkflowRunRepository:
+    def create(
+        self,
+        session: Session,
+        project_id: uuid.UUID,
+        raw_idea: str,
+        *,
+        current_stage: str = "init",
+        status: str = "running",
+        pending_gate_id: uuid.UUID | None = None,
+    ) -> WorkflowRun:
+        run = WorkflowRun(
+            project_id=project_id,
+            raw_idea=raw_idea,
+            current_stage=current_stage,
+            status=status,
+            pending_gate_id=pending_gate_id,
+        )
+        session.add(run)
+        session.flush()
+        return run
+
+    def get(self, session: Session, run_id: uuid.UUID) -> WorkflowRun | None:
+        return session.get(WorkflowRun, run_id)
+
+    def get_latest_for_project(self, session: Session, project_id: uuid.UUID) -> WorkflowRun | None:
+        stmt = (
+            select(WorkflowRun)
+            .where(WorkflowRun.project_id == project_id)
+            .order_by(WorkflowRun.started_at.desc())
+            .limit(1)
+        )
+        return session.scalar(stmt)
+
+    def list_for_project(self, session: Session, project_id: uuid.UUID) -> list[WorkflowRun]:
+        stmt = (
+            select(WorkflowRun)
+            .where(WorkflowRun.project_id == project_id)
+            .order_by(WorkflowRun.started_at.asc())
+        )
+        return list(session.scalars(stmt))
+
+    def update_state(
+        self,
+        session: Session,
+        run_id: uuid.UUID,
+        *,
+        current_stage: str | None = None,
+        status: str | None = None,
+        pending_gate_id: uuid.UUID | None = None,
+        clear_pending_gate: bool = False,
+        last_error: str | None = None,
+        clear_last_error: bool = False,
+        completed_at: datetime | None = None,
+    ) -> WorkflowRun:
+        run = session.get(WorkflowRun, run_id)
+        if run is None:
+            raise DatabaseError(
+                f"WorkflowRun {run_id} not found.",
+                code="WORKFLOW_RUN_NOT_FOUND",
+                recoverable=False,
+                context={"run_id": str(run_id)},
+            )
+        if current_stage is not None:
+            run.current_stage = current_stage
+        if status is not None:
+            run.status = status
+        if clear_pending_gate:
+            run.pending_gate_id = None
+        elif pending_gate_id is not None:
+            run.pending_gate_id = pending_gate_id
+        if clear_last_error:
+            run.last_error = None
+        elif last_error is not None:
+            run.last_error = last_error
+        if completed_at is not None:
+            run.completed_at = completed_at
+        session.flush()
+        return run
+
+
+class WorkflowCheckpointRepository:
+    def create(
+        self,
+        session: Session,
+        run_id: uuid.UUID,
+        project_id: uuid.UUID,
+        step_index: int,
+        stage: str,
+        state_payload: dict[str, Any],
+        checksum: str,
+    ) -> WorkflowCheckpoint:
+        checkpoint = WorkflowCheckpoint(
+            run_id=run_id,
+            project_id=project_id,
+            step_index=step_index,
+            stage=stage,
+            state_payload=state_payload,
+            checksum=checksum,
+        )
+        session.add(checkpoint)
+        session.flush()
+        return checkpoint
+
+    def get(self, session: Session, checkpoint_id: uuid.UUID) -> WorkflowCheckpoint | None:
+        return session.get(WorkflowCheckpoint, checkpoint_id)
+
+    def get_latest_for_run(self, session: Session, run_id: uuid.UUID) -> WorkflowCheckpoint | None:
+        stmt = (
+            select(WorkflowCheckpoint)
+            .where(WorkflowCheckpoint.run_id == run_id)
+            .order_by(WorkflowCheckpoint.step_index.desc())
+            .limit(1)
+        )
+        return session.scalar(stmt)
+
+    def get_latest_for_project(
+        self, session: Session, project_id: uuid.UUID
+    ) -> WorkflowCheckpoint | None:
+        stmt = (
+            select(WorkflowCheckpoint)
+            .where(WorkflowCheckpoint.project_id == project_id)
+            .order_by(WorkflowCheckpoint.created_at.desc(), WorkflowCheckpoint.step_index.desc())
+            .limit(1)
+        )
+        return session.scalar(stmt)
+
+    def get_next_step_index(self, session: Session, run_id: uuid.UUID) -> int:
+        stmt = select(func.coalesce(func.max(WorkflowCheckpoint.step_index), -1) + 1).where(
+            WorkflowCheckpoint.run_id == run_id
+        )
+        next_step = session.scalar(stmt)
+        return int(next_step) if next_step is not None else 0
+
+    def list_for_run(self, session: Session, run_id: uuid.UUID) -> list[WorkflowCheckpoint]:
+        stmt = (
+            select(WorkflowCheckpoint)
+            .where(WorkflowCheckpoint.run_id == run_id)
+            .order_by(WorkflowCheckpoint.step_index.asc())
+        )
         return list(session.scalars(stmt))
