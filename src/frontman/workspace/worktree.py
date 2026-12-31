@@ -4,6 +4,7 @@ from pathlib import Path
 
 from pydantic import BaseModel
 
+_TRUNCATION_MARKER = "\n...[truncated]"
 _REPO_LOCKS_GUARD = threading.Lock()
 _REPO_LOCKS: dict[Path, threading.Lock] = {}
 
@@ -30,6 +31,17 @@ class WorktreeInfo(BaseModel):
     head_commit: str | None
 
 
+class WorktreeDiffSummary(BaseModel):
+    task_id: str
+    branch_name: str
+    worktree_path: Path
+    base_branch: str
+    changed_files: list[str]
+    diff_stat: str
+    patch: str
+    truncated: bool
+
+
 class GitWorktreeManager:
     def _run_git(self, repo_root: Path, args: list[str]) -> subprocess.CompletedProcess[str]:
         proc = subprocess.run(
@@ -45,6 +57,19 @@ class GitWorktreeManager:
         if proc.returncode != 0:
             raise WorktreeError(f"git {' '.join(args)} failed: {proc.stderr.strip()}")
         return proc
+
+    def _ref_exists(self, repo_root: Path, ref: str) -> bool:
+        proc = subprocess.run(
+            ["git", "rev-parse", "--verify", "--quiet", ref],
+            cwd=str(repo_root),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            shell=False,
+            check=False,
+        )
+        return proc.returncode == 0
 
     def _branch_exists(self, repo_root: Path, branch: str) -> bool:
         proc = subprocess.run(
@@ -258,3 +283,113 @@ class GitWorktreeManager:
             if not existing:
                 self._run_git(repo_root, ["branch", integration_branch, base_branch])
             return integration_branch
+
+    def get_worktree_diff(
+        self,
+        repo_root: Path,
+        task_id: str,
+        *,
+        base_branch: str = "frontman/integration",
+        max_chars: int = 20_000,
+    ) -> WorktreeDiffSummary:
+        if max_chars <= 0:
+            raise WorktreeError("max_chars must be a positive integer.")
+
+        if self._ref_exists(repo_root, base_branch):
+            resolved_base = base_branch
+        elif base_branch != "main" and self._ref_exists(repo_root, "main"):
+            resolved_base = "main"
+        else:
+            raise WorktreeError(f"Base branch '{base_branch}' does not exist.")
+
+        wt_path = self.worktree_path_for(repo_root, task_id)
+        branch = self.branch_name_for(task_id)
+        has_worktree = wt_path.is_dir() and (wt_path / ".git").exists()
+        has_branch = self._branch_exists(repo_root, branch)
+        if not has_worktree and not has_branch:
+            raise WorktreeError(f"No worktree or branch exists for task {task_id}.")
+
+        diff_cwd = repo_root if has_branch else wt_path
+        target_ref = branch if has_branch else "HEAD"
+        diff_range = f"{resolved_base}...{target_ref}"
+
+        committed_name_out = self._run_git(diff_cwd, ["diff", "--name-only", diff_range]).stdout
+        committed_files = [line.strip() for line in committed_name_out.splitlines() if line.strip()]
+        committed_stat = self._run_git(diff_cwd, ["diff", "--stat", diff_range]).stdout.strip()
+        committed_patch = self._run_git(diff_cwd, ["diff", diff_range]).stdout.strip()
+
+        uncommitted_files: list[str] = []
+        uncommitted_stat = ""
+        uncommitted_patch = ""
+        untracked_files: list[str] = []
+        untracked_stat_lines: list[str] = []
+        untracked_patches: list[str] = []
+
+        if has_worktree:
+            uncommitted_name_out = self._run_git(wt_path, ["diff", "--name-only", "HEAD"]).stdout
+            uncommitted_files = [
+                line.strip() for line in uncommitted_name_out.splitlines() if line.strip()
+            ]
+            uncommitted_stat = self._run_git(wt_path, ["diff", "--stat", "HEAD"]).stdout.strip()
+            uncommitted_patch = self._run_git(wt_path, ["diff", "HEAD"]).stdout.strip()
+            untracked_files = [
+                line.strip()
+                for line in self._run_git(
+                    wt_path, ["ls-files", "--others", "--exclude-standard"]
+                ).stdout.splitlines()
+                if line.strip()
+            ]
+            for rel in untracked_files:
+                untracked_stat_lines.append(f" {rel} | untracked")
+                file_path = wt_path / rel
+                if file_path.is_file():
+                    raw_bytes = file_path.read_bytes()
+                    if b"\x00" in raw_bytes:
+                        body = "Binary file differs"
+                    else:
+                        text = raw_bytes.decode("utf-8", errors="replace")
+                        lines = text.splitlines()
+                        added = "\n".join(f"+{line}" for line in lines)
+                        body = f"@@ -0,0 +1,{len(lines)} @@\n{added}" if lines else ""
+                    untracked_patches.append(
+                        f"diff --git a/{rel} b/{rel}\n"
+                        f"new file mode 100644\n"
+                        f"--- /dev/null\n"
+                        f"+++ b/{rel}\n"
+                        f"{body}".rstrip()
+                    )
+
+        seen: set[str] = set()
+        changed_files: list[str] = []
+        for rel in [*committed_files, *uncommitted_files, *untracked_files]:
+            if rel and rel not in seen:
+                seen.add(rel)
+                changed_files.append(rel)
+
+        stat_parts = [
+            s for s in (committed_stat, uncommitted_stat, "\n".join(untracked_stat_lines)) if s
+        ]
+        diff_stat = "\n".join(stat_parts)
+
+        patch_parts = [
+            p for p in (committed_patch, uncommitted_patch, "\n\n".join(untracked_patches)) if p
+        ]
+        patch = "\n\n".join(patch_parts)
+        truncated = False
+        if len(patch) > max_chars:
+            truncated = True
+            if max_chars <= len(_TRUNCATION_MARKER):
+                patch = patch[:max_chars]
+            else:
+                patch = patch[: max_chars - len(_TRUNCATION_MARKER)] + _TRUNCATION_MARKER
+
+        return WorktreeDiffSummary(
+            task_id=task_id,
+            branch_name=branch,
+            worktree_path=wt_path,
+            base_branch=resolved_base,
+            changed_files=changed_files,
+            diff_stat=diff_stat,
+            patch=patch,
+            truncated=truncated,
+        )

@@ -6,6 +6,7 @@ from pathlib import Path
 import pytest
 
 from frontman.workspace import GitWorktreeManager, WorktreeError
+from frontman.workspace.worktree import WorktreeDiffSummary
 
 
 def _init_repo(repo_root: Path) -> None:
@@ -190,3 +191,57 @@ def test_concurrent_worktree_creation_is_thread_safe(tmp_path: Path) -> None:
         assert info.branch_name == f"frontman/task-{tid}"
         assert (info.path / ".git").exists()
 
+
+def test_get_worktree_diff_committed_uncommitted_fallback_and_truncation(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _init_repo(repo)
+
+    mgr = GitWorktreeManager()
+
+    # Missing task raises WorktreeError
+    with pytest.raises(WorktreeError):
+        mgr.get_worktree_diff(repo, "missing-task")
+
+    # Missing base_branch without main fallback raises WorktreeError
+    with pytest.raises(WorktreeError):
+        mgr.get_worktree_diff(repo, "missing-task", base_branch="nonexistent")
+
+    # Falls back to 'main' when 'frontman/integration' does not exist yet
+    wt = mgr.create_worktree(repo, "diff-t1", base_branch="main")
+    (wt.path / "committed.py").write_text("VALUE = 1\n", encoding="utf-8")
+    mgr.commit_changes(wt.path, "feat: committed change")
+
+    # Also add uncommitted modification and an untracked file
+    (wt.path / "README.md").write_text("# Demo\nUpdated\n", encoding="utf-8")
+    (wt.path / "untracked.py").write_text("EXTRA = 2\n", encoding="utf-8")
+
+    summary = mgr.get_worktree_diff(repo, "diff-t1")
+    assert isinstance(summary, WorktreeDiffSummary)
+    assert summary.task_id == "diff-t1"
+    assert summary.branch_name == "frontman/task-diff-t1"
+    assert summary.base_branch == "main"
+    assert summary.truncated is False
+    assert set(summary.changed_files) == {"committed.py", "README.md", "untracked.py"}
+    assert "committed.py" in summary.diff_stat
+    assert "untracked.py" in summary.diff_stat
+    assert "VALUE = 1" in summary.patch
+    assert "Updated" in summary.patch
+    assert "+EXTRA = 2" in summary.patch
+
+    # Once frontman/integration exists, it is preferred as base_branch
+    mgr.ensure_integration_branch(repo)
+    int_summary = mgr.get_worktree_diff(repo, "diff-t1")
+    assert int_summary.base_branch == "frontman/integration"
+
+    # Truncation strictly bounds patch length
+    bounded = mgr.get_worktree_diff(repo, "diff-t1", max_chars=80)
+    assert bounded.truncated is True
+    assert len(bounded.patch) <= 80
+    assert bounded.patch.endswith("...[truncated]")
+
+    # Works even if worktree directory is removed while branch remains
+    mgr.remove_worktree(repo, "diff-t1", force=True)
+    branch_only = mgr.get_worktree_diff(repo, "diff-t1")
+    assert branch_only.changed_files == ["committed.py"]
+    assert "VALUE = 1" in branch_only.patch
