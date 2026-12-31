@@ -1,4 +1,5 @@
 from datetime import datetime
+from decimal import Decimal
 from enum import StrEnum
 from typing import Any, Literal
 from uuid import UUID, uuid4
@@ -90,6 +91,8 @@ class AgentContext(BaseModel):
     task_id: UUID | None = None
     artifact_refs: list[ArtifactReference] = Field(default_factory=list)
     scoped_files: list[str] = Field(default_factory=list)
+    file_snippets: dict[str, str] = Field(default_factory=dict)
+    blocked_files: list[str] = Field(default_factory=list)
     provenance: str | None = None
 
 
@@ -207,3 +210,29 @@ class SecurityReviewInput(AgentInput):
 class SecurityReviewOutput(AgentOutput):
     decision: VerificationDecision
     findings: list[VerificationFinding] = Field(default_factory=list)
+
+
+class DeliveryReportInput(AgentInput):
+    project_name: str = ""
+    raw_idea: str = ""
+    artifacts: list[ArtifactReference] = Field(default_factory=list)
+    task_results: list[dict[str, Any]] = Field(default_factory=list)
+    total_tasks: int = Field(default=0, ge=0)
+    completed_tasks: int = Field(default=0, ge=0)
+    verification_evidence: list[ArtifactReference] = Field(default_factory=list)
+    verification_decision: VerificationDecision | None = None
+    security_review: SecurityReviewOutput | None = None
+    total_tokens: int = Field(default=0, ge=0)
+    estimated_cost_usd: Decimal = Field(default=Decimal("0"), ge=0)
+
+
+class DeliveryReportOutput(AgentOutput):
+    summary: str = ""
+    highlights: list[str] = Field(default_factory=list)
+    recommendations: list[str] = Field(default_factory=list)
+    release_ready: bool = False
+    artifact_refs: list[ArtifactReference] = Field(default_factory=list)
+    total_tasks: int = Field(default=0, ge=0)
+    completed_tasks: int = Field(default=0, ge=0)
+    total_tokens: int = Field(default=0, ge=0)
+    estimated_cost_usd: Decimal = Field(default=Decimal("0"), ge=0)
