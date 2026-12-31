@@ -1,0 +1,431 @@
+import subprocess
+import uuid
+from datetime import UTC, datetime
+from decimal import Decimal
+from pathlib import Path
+from typing import Any
+
+import pytest
+from sqlalchemy.orm import Session, sessionmaker
+
+from frontman.agents.contracts import ArtifactType, FileEdit
+from frontman.agents.implementer import _ImplementerPayload
+from frontman.agents.task_planner import TaskDraft, _TaskPlanPayload
+from frontman.db.models import (
+    ApprovalGate,
+    Artifact,
+    DeliveryReport,
+    ExecutionLog,
+    Project,
+    SecurityAuditLog,
+    Task,
+    TokenUsage,
+    WorkflowCheckpoint,
+    WorkflowRun,
+)
+from frontman.llm.mock_provider import DeterministicMockProvider
+from frontman.orchestrator.approvals import ApprovalError
+from frontman.orchestrator.factory import FactoryOrchestrator
+from frontman.orchestrator.state import WorkflowStage
+from frontman.verification import VerificationRunner
+from frontman.workspace.runner import CommandResult
+
+
+class _PassRunner:
+    def run(self, command: list[str], *, cwd: Path, **_: object) -> CommandResult:
+        _ = cwd
+        return CommandResult(command=command, returncode=0, stdout="ok", stderr="")
+
+
+class _InMemoryStore:
+    """In-memory relational state backing FactoryOrchestrator E2E tests."""
+
+    def __init__(self) -> None:
+        self.projects: dict[uuid.UUID, Project] = {}
+        self.artifacts: dict[uuid.UUID, Artifact] = {}
+        self.tasks: dict[uuid.UUID, Task] = {}
+        self.gates: dict[uuid.UUID, ApprovalGate] = {}
+        self.exec_logs: list[ExecutionLog] = []
+        self.sec_logs: list[SecurityAuditLog] = []
+        self.token_usage: list[TokenUsage] = []
+        self.runs: dict[uuid.UUID, WorkflowRun] = {}
+        self.checkpoints: list[WorkflowCheckpoint] = []
+        self.delivery_reports: dict[uuid.UUID, DeliveryReport] = {}
+
+    def session_factory(self) -> sessionmaker[Session]:
+        store = self
+
+        class _Factory:
+            def __call__(self) -> "_InMemorySession":
+                return _InMemorySession(store)
+
+        return _Factory()  # type: ignore[return-value]
+
+
+class _ExecuteResult:
+    def __init__(self, rows: list[Any]) -> None:
+        self._rows = rows
+
+    def all(self) -> list[Any]:
+        return list(self._rows)
+
+    def one(self) -> Any:
+        return self._rows[0]
+
+
+class _InMemorySession:
+    def __init__(self, store: _InMemoryStore) -> None:
+        self._store = store
+
+    def add(self, obj: Any) -> None:
+        now = datetime.now(UTC)
+        if getattr(obj, "id", None) is None:
+            obj.id = uuid.uuid4()
+        if hasattr(obj, "created_at") and getattr(obj, "created_at", None) is None:
+            obj.created_at = now
+        if hasattr(obj, "updated_at") and getattr(obj, "updated_at", None) is None:
+            obj.updated_at = now
+
+        if isinstance(obj, Project):
+            if not obj.lifecycle_stage:
+                obj.lifecycle_stage = "init"
+            self._store.projects[obj.id] = obj
+        elif isinstance(obj, Artifact):
+            self._store.artifacts[obj.id] = obj
+        elif isinstance(obj, Task):
+            if not obj.status:
+                obj.status = "pending"
+            if obj.retry_count is None:
+                obj.retry_count = 0
+            if not obj.dependencies:
+                obj.dependencies = []
+            self._store.tasks[obj.id] = obj
+        elif isinstance(obj, ApprovalGate):
+            if not obj.status:
+                obj.status = "pending"
+            self._store.gates[obj.id] = obj
+        elif isinstance(obj, ExecutionLog):
+            self._store.exec_logs.append(obj)
+        elif isinstance(obj, SecurityAuditLog):
+            self._store.sec_logs.append(obj)
+        elif isinstance(obj, TokenUsage):
+            self._store.token_usage.append(obj)
+        elif isinstance(obj, WorkflowRun):
+            if getattr(obj, "started_at", None) is None:
+                obj.started_at = now
+            self._store.runs[obj.id] = obj
+        elif isinstance(obj, WorkflowCheckpoint):
+            self._store.checkpoints.append(obj)
+        elif isinstance(obj, DeliveryReport):
+            self._store.delivery_reports[obj.id] = obj
+
+    def get(self, model: type[Any], obj_id: uuid.UUID) -> Any | None:
+        mapping: dict[type[Any], dict[uuid.UUID, Any]] = {
+            Project: self._store.projects,
+            Artifact: self._store.artifacts,
+            Task: self._store.tasks,
+            ApprovalGate: self._store.gates,
+            WorkflowRun: self._store.runs,
+            DeliveryReport: self._store.delivery_reports,
+        }
+        bucket = mapping.get(model)
+        return bucket.get(obj_id) if bucket is not None else None
+
+    @staticmethod
+    def _compile_params(stmt: Any) -> tuple[str, dict[str, Any]]:
+        compiled = stmt.compile()
+        return str(compiled), dict(compiled.params)
+
+    @staticmethod
+    def _uuid_values(params: dict[str, Any]) -> list[uuid.UUID]:
+        out: list[uuid.UUID] = []
+        for val in params.values():
+            if isinstance(val, uuid.UUID):
+                out.append(val)
+        return out
+
+    def scalars(self, stmt: Any) -> list[Any]:
+        sql, params = self._compile_params(stmt)
+        uuids = self._uuid_values(params)
+        pid = uuids[0] if uuids else None
+
+        if "FROM tasks" in sql:
+            tasks = [t for t in self._store.tasks.values() if pid is None or t.project_id == pid]
+            if "FOR UPDATE SKIP LOCKED" in sql:
+                ready = [
+                    t
+                    for t in tasks
+                    if t.status == "pending"
+                    and all(dep.status == "completed" for dep in t.dependencies)
+                ]
+                limit_val = next(
+                    (v for k, v in params.items() if "param" in k and isinstance(v, int)),
+                    None,
+                )
+                return ready[:limit_val] if limit_val is not None else ready
+            status_vals = [v for k, v in params.items() if "status" in k and isinstance(v, str)]
+            if status_vals:
+                tasks = [t for t in tasks if t.status == status_vals[0]]
+            return tasks
+
+        if "FROM projects" in sql:
+            return list(self._store.projects.values())
+
+        if "FROM artifacts" in sql:
+            arts = [a for a in self._store.artifacts.values() if pid is None or a.project_id == pid]
+            type_vals = [v for k, v in params.items() if "type" in k and isinstance(v, str)]
+            if type_vals:
+                arts = [a for a in arts if a.type == type_vals[0]]
+            return sorted(arts, key=lambda a: (a.type, a.version))
+
+        if "FROM approval_gates" in sql:
+            gates = [g for g in self._store.gates.values() if pid is None or g.project_id == pid]
+            if "approval_gates.status" in sql:
+                gates = [g for g in gates if g.status == "pending"]
+            return gates
+
+        if "FROM execution_logs" in sql:
+            logs = [lg for lg in self._store.exec_logs if pid is None or lg.project_id == pid]
+            limit_val = next(
+                (v for k, v in params.items() if "param" in k and isinstance(v, int)),
+                None,
+            )
+            return logs[:limit_val] if limit_val is not None else logs
+
+        if "FROM security_audit_logs" in sql:
+            sec = [lg for lg in self._store.sec_logs if pid is None or lg.project_id == pid]
+            limit_val = next(
+                (v for k, v in params.items() if "param" in k and isinstance(v, int)),
+                None,
+            )
+            return sec[:limit_val] if limit_val is not None else sec
+
+        if "FROM workflow_runs" in sql:
+            return [r for r in self._store.runs.values() if pid is None or r.project_id == pid]
+
+        if "FROM workflow_checkpoints" in sql:
+            return [cp for cp in self._store.checkpoints if pid is None or cp.run_id == pid]
+
+        return []
+
+    def scalar(self, stmt: Any) -> Any:
+        sql, params = self._compile_params(stmt)
+        uuids = self._uuid_values(params)
+        pid = uuids[0] if uuids else None
+
+        if "max(artifacts.version)" in sql:
+            type_vals = [v for k, v in params.items() if "type" in k and isinstance(v, str)]
+            atype = type_vals[0] if type_vals else None
+            versions = [
+                a.version
+                for a in self._store.artifacts.values()
+                if a.project_id == pid and (atype is None or a.type == atype)
+            ]
+            return max(versions, default=0) + 1
+
+        if "FROM artifacts" in sql:
+            type_vals = [v for k, v in params.items() if "type" in k and isinstance(v, str)]
+            atype = type_vals[0] if type_vals else None
+            matches = [
+                a
+                for a in self._store.artifacts.values()
+                if a.project_id == pid and (atype is None or a.type == atype)
+            ]
+            return max(matches, key=lambda a: a.version) if matches else None
+
+        if "FROM workflow_runs" in sql:
+            matches = [r for r in self._store.runs.values() if r.project_id == pid]
+            return matches[-1] if matches else None
+
+        if "max(workflow_checkpoints.step_index)" in sql:
+            steps = [cp.step_index for cp in self._store.checkpoints if cp.run_id == pid]
+            return max(steps, default=-1) + 1
+
+        if "FROM workflow_checkpoints" in sql:
+            if "workflow_checkpoints.run_id" in sql:
+                cps = [cp for cp in self._store.checkpoints if cp.run_id == pid]
+            else:
+                cps = [cp for cp in self._store.checkpoints if cp.project_id == pid]
+            return max(cps, key=lambda c: c.step_index) if cps else None
+
+        if "FROM delivery_reports" in sql:
+            reports = [r for r in self._store.delivery_reports.values() if r.project_id == pid]
+            return reports[-1] if reports else None
+
+        return None
+
+    def execute(self, stmt: Any) -> _ExecuteResult:
+        sql, params = self._compile_params(stmt)
+        if "FROM token_usage" in sql:
+            uuids = self._uuid_values(params)
+            pid = uuids[0] if uuids else None
+            entries = [u for u in self._store.token_usage if u.project_id == pid]
+            total_tok = sum(u.prompt_tokens + u.completion_tokens for u in entries)
+            total_cost = sum((u.cost_usd or Decimal("0.000000")) for u in entries)
+            return _ExecuteResult([(total_tok, total_cost)])
+        return _ExecuteResult([])
+
+    def flush(self) -> None:
+        return None
+
+    def commit(self) -> None:
+        return None
+
+    def rollback(self) -> None:
+        return None
+
+    def close(self) -> None:
+        return None
+
+
+def _init_repo(repo: Path) -> None:
+    subprocess.run(["git", "init", "-b", "main"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(
+        ["git", "config", "user.email", "test@example.com"],
+        cwd=repo,
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        ["git", "config", "user.name", "Test User"],
+        cwd=repo,
+        check=True,
+        capture_output=True,
+    )
+    (repo / "tests").mkdir()
+    (repo / "src").mkdir()
+    (repo / "pyproject.toml").write_text("[tool.ruff]\n[tool.mypy]\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True)
+
+
+@pytest.mark.asyncio
+async def test_factory_orchestrator_full_idea_to_delivery_e2e(tmp_path: Path) -> None:
+    repo = tmp_path / "todo_repo"
+    repo.mkdir()
+    _init_repo(repo)
+
+    store = _InMemoryStore()
+    provider = DeterministicMockProvider()
+    provider.enqueue_for_schema(
+        "_TaskPlanPayload",
+        _TaskPlanPayload(
+            tasks=[
+                TaskDraft(
+                    key="models",
+                    title="Create Todo model",
+                    description="Create todo dataclass",
+                    acceptance_criteria="Model imports cleanly",
+                    depends_on=[],
+                ),
+                TaskDraft(
+                    key="service",
+                    title="Create Todo service",
+                    description="Create in-memory todo service",
+                    acceptance_criteria="Service passes checks",
+                    depends_on=["models"],
+                ),
+            ]
+        ),
+    )
+    provider.enqueue_for_schema(
+        "_ImplementerPayload",
+        _ImplementerPayload(
+            changed_files=["src/models.py"],
+            summary="Create todo model",
+            blockers=[],
+            file_edits=[
+                FileEdit(
+                    path="src/models.py",
+                    content="class Todo:\n    pass\n",
+                    action="create",
+                )
+            ],
+        ),
+        _ImplementerPayload(
+            changed_files=["src/service.py"],
+            summary="Create todo service",
+            blockers=[],
+            file_edits=[
+                FileEdit(
+                    path="src/service.py",
+                    content="def create_todo(title: str) -> str:\n    return title\n",
+                    action="create",
+                )
+            ],
+        ),
+    )
+
+    factory = FactoryOrchestrator.for_testing(
+        session_factory=store.session_factory(),
+        llm_provider=provider,
+        verification_runner=VerificationRunner(command_runner=_PassRunner()),  # type: ignore[arg-type]
+        use_budget_store=False,
+    )
+
+    proj = factory.create_project("todo-api", repo, token_budget=250_000)
+    assert len(factory.list_projects()) == 1
+
+    # 1. Submit idea -> Requirements + Spec -> GATE_SPEC_ARCH
+    p1 = await factory.submit_idea(proj.id, "Build a Todo API service")
+    assert p1.stage == WorkflowStage.GATE_SPEC_ARCH
+    assert p1.pending_gate_id is not None
+
+    # Approve spec_arch
+    pending_gates = factory.list_approvals(proj.id, pending_only=True)
+    assert len(pending_gates) == 1
+    factory.resolve_approval(pending_gates[0].id, approved=True, feedback="Approved spec")
+
+    # 2. Run project -> Architecture + Task Plan -> GATE_TASK_PLAN
+    p2 = await factory.run_project(proj.id)
+    assert p2.stage == WorkflowStage.GATE_TASK_PLAN
+    assert p2.pending_gate_id is not None
+    tasks = factory.list_tasks(proj.id)
+    assert len(tasks) == 2
+
+    # Approve task_plan
+    factory.resolve_approval(p2.pending_gate_id, approved=True)
+
+    # 3. Run project -> Implementation, verification, security, integration -> GATE_DELIVERY
+    p3 = await factory.run_project(proj.id, max_concurrency=2)
+    assert p3.stage == WorkflowStage.GATE_DELIVERY
+    assert p3.pending_gate_id is not None
+
+    # Delivery before final approval fails closed
+    with pytest.raises(ApprovalError) as exc_unapproved:
+        await factory.deliver_project(proj.id)
+    assert exc_unapproved.value.code == "GATE_NOT_APPROVED"
+
+    # Approve final delivery gate -> deliver_project merges to main and writes DeliveryReport
+    factory.resolve_approval(p3.pending_gate_id, approved=True, feedback="Ship it")
+    delivery = await factory.deliver_project(proj.id)
+    assert delivery.delivered is True
+    assert delivery.delivery_report_id is not None
+    assert delivery.artifact_id is not None
+    assert delivery.total_tasks == 2
+    assert delivery.completed_tasks == 2
+    assert delivery.total_tokens > 0
+    assert (repo / "src" / "models.py").is_file()
+    assert (repo / "src" / "service.py").is_file()
+
+    inspection = factory.inspect_project(proj.id)
+    assert inspection.current_stage == WorkflowStage.DELIVERED.value
+    assert inspection.completed_tasks == 2
+    assert inspection.total_tokens > 0
+
+    artifacts = factory.list_artifacts(proj.id, verify_checksums=True)
+    artifact_types = {a.type for a in artifacts}
+    assert {
+        ArtifactType.REQUIREMENTS.value,
+        ArtifactType.SPEC.value,
+        ArtifactType.ARCHITECTURE.value,
+        ArtifactType.TASK_PLAN.value,
+        ArtifactType.VERIFICATION_EVIDENCE.value,
+        ArtifactType.DELIVERY_REPORT.value,
+    }.issubset(artifact_types)
+    assert all(a.integrity_valid is True for a in artifacts)
+
+    exec_logs = factory.list_logs(proj.id, security=False, limit=100)
+    sec_logs = factory.list_logs(proj.id, security=True, limit=100)
+    assert len(exec_logs) > 0
+    assert len(sec_logs) > 0
