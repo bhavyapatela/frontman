@@ -7,11 +7,15 @@ from unittest.mock import MagicMock
 import pytest
 from sqlalchemy.orm import Session, sessionmaker
 
-from frontman.agents.implementer import ImplementerAgent
+from frontman.agents.contracts import FileEdit
+from frontman.agents.implementer import ImplementerAgent, _ImplementerPayload
+from frontman.agents.security_reviewer import SecurityReviewerAgent
+from frontman.agents.verifier import VerifierAgent
 from frontman.core.errors import DatabaseError, ValidationError, WorkflowError
 from frontman.db.models import ApprovalGate, ExecutionLog, Task
 from frontman.db.repositories import ExecutionLogRepository, TaskRepository
 from frontman.llm.mock_provider import DeterministicMockProvider
+from frontman.orchestrator.approvals import ApprovalManager, GateType
 from frontman.orchestrator.claiming import (
     claim_next_tasks,
     complete_task,
@@ -20,7 +24,12 @@ from frontman.orchestrator.claiming import (
     release_claim,
     transition_task_status,
 )
+from frontman.orchestrator.integrator import IntegrationCoordinator
 from frontman.orchestrator.scheduler import TaskScheduler
+from frontman.security.audit import SecurityAuditService
+from frontman.verification import VerificationRunner
+from frontman.workspace import GitWorktreeManager, WorkspaceManager
+from frontman.workspace.runner import ApprovalRequiredError, CommandResult
 
 
 class _ClaimingSessionHarness:
@@ -286,3 +295,211 @@ async def test_scheduler_detects_dependency_deadlock_and_fails_closed(tmp_path: 
     assert t_a.status == "blocked"
     assert t_b.status == "blocked"
     assert any(log.action == "dependency_deadlock_detected" for log in harness.logs)
+
+
+class _PassCommandRunner:
+    def run(self, command: list[str], *, cwd: Path, **_: object) -> CommandResult:
+        _ = cwd
+        return CommandResult(command=command, returncode=0, stdout="ok", stderr="")
+
+
+class _ApprovalCommandRunner:
+    def run(self, command: list[str], *, cwd: Path, **_: object) -> CommandResult:
+        _ = (command, cwd)
+        raise ApprovalRequiredError("alembic upgrade requires approval")
+
+
+class _FailPytestRunner:
+    def run(self, command: list[str], *, cwd: Path, **_: object) -> CommandResult:
+        _ = cwd
+        code = 1 if command[0] == "pytest" else 0
+        return CommandResult(command=command, returncode=code, stdout="", stderr="failed")
+
+
+@pytest.mark.asyncio
+async def test_scheduler_parallel_execution_and_serialized_integration(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _init_git_repo(repo)
+    (repo / "tests").mkdir()
+    (repo / "src").mkdir()
+    (repo / "pyproject.toml").write_text("[tool.ruff]\n[tool.mypy]\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "setup"], cwd=repo, check=True, capture_output=True)
+
+    harness = _SchedulerHarness()
+    project_id = uuid.uuid4()
+    t1 = harness.add_task(project_id=project_id, title="Module A", status="pending")
+    t2 = harness.add_task(project_id=project_id, title="Module B", status="pending")
+    t3 = harness.add_task(
+        project_id=project_id,
+        title="Wire A and B",
+        status="pending",
+        depends_on=[t1, t2],
+    )
+
+    provider = DeterministicMockProvider(
+        responses=[
+            _ImplementerPayload(
+                changed_files=["src/mod_a.py"],
+                summary="Create mod_a",
+                blockers=[],
+                file_edits=[FileEdit(path="src/mod_a.py", content="A = 1\n", action="create")],
+            ),
+            _ImplementerPayload(
+                changed_files=["src/mod_b.py"],
+                summary="Create mod_b",
+                blockers=[],
+                file_edits=[FileEdit(path="src/mod_b.py", content="B = 2\n", action="create")],
+            ),
+            _ImplementerPayload(
+                changed_files=["src/main.py"],
+                summary="Create main",
+                blockers=[],
+                file_edits=[FileEdit(path="src/main.py", content="C = 3\n", action="create")],
+            ),
+        ]
+    )
+
+    wt_mgr = GitWorktreeManager()
+    verification_runner = VerificationRunner(command_runner=_PassCommandRunner())  # type: ignore[arg-type]
+    audit = SecurityAuditService()
+    scheduler = TaskScheduler(
+        session_factory=harness.session_factory(),
+        implementer=ImplementerAgent(
+            provider,
+            workspace_manager=WorkspaceManager(),
+            worktree_manager=wt_mgr,
+        ),
+        verifier=VerifierAgent(verification_runner),
+        security_reviewer=SecurityReviewerAgent(audit_service=audit),
+        worktree_manager=wt_mgr,
+        integrator=IntegrationCoordinator(worktree_mgr=wt_mgr, verifier=verification_runner),
+        audit_service=audit,
+        task_repo=harness.task_repo,
+        log_repo=harness.log_repo,
+        max_concurrency=2,
+    )
+
+    outcome = await scheduler.run_project_tasks(project_id=project_id, repo_root=repo)
+    assert outcome.all_completed is True
+    assert set(outcome.completed_task_ids) == {t1.id, t2.id, t3.id}
+    assert t1.branch_name == f"frontman/task-{t1.id}"
+    integ_wt = (repo / ".worktrees" / "_integration").resolve()
+    assert (integ_wt / "src" / "mod_a.py").is_file()
+    assert (integ_wt / "src" / "mod_b.py").is_file()
+    assert (integ_wt / "src" / "main.py").is_file()
+
+
+@pytest.mark.asyncio
+async def test_scheduler_escalates_security_findings_and_approval_required(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _init_git_repo(repo)
+    (repo / "tests").mkdir()
+    subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "setup"], cwd=repo, check=True, capture_output=True)
+
+    harness = _SchedulerHarness()
+    project_id = uuid.uuid4()
+    t_sec = harness.add_task(project_id=project_id, title="Risky change", status="pending")
+
+    provider = DeterministicMockProvider(
+        responses=[
+            _ImplementerPayload(
+                changed_files=["bad.py"],
+                summary="Add subprocess call",
+                blockers=[],
+                file_edits=[
+                    FileEdit(
+                        path="bad.py",
+                        content="import subprocess\nsubprocess.run('ls', shell=True)\n",
+                        action="create",
+                    )
+                ],
+            )
+        ]
+    )
+    wt_mgr = GitWorktreeManager()
+    audit = SecurityAuditService()
+    approvals = ApprovalManager(audit_service=audit, log_repo=harness.log_repo)
+    verification_runner = VerificationRunner(command_runner=_PassCommandRunner())  # type: ignore[arg-type]
+
+    scheduler = TaskScheduler(
+        session_factory=harness.session_factory(),
+        implementer=ImplementerAgent(
+            provider,
+            workspace_manager=WorkspaceManager(),
+            worktree_manager=wt_mgr,
+        ),
+        verifier=VerifierAgent(verification_runner),
+        security_reviewer=SecurityReviewerAgent(audit_service=audit),
+        worktree_manager=wt_mgr,
+        approval_manager=approvals,
+        audit_service=audit,
+        task_repo=harness.task_repo,
+        log_repo=harness.log_repo,
+    )
+
+    outcome = await scheduler.run_project_tasks(project_id=project_id, repo_root=repo)
+    assert outcome.high_risk_gate_id is not None
+    assert t_sec.status == "blocked"
+    assert harness.gates[outcome.high_risk_gate_id].gate_type == GateType.HIGH_RISK.value
+
+    # ApprovalRequiredError during verification also escalates to GATE_HIGH_RISK
+    harness2 = _SchedulerHarness()
+    project_id2 = uuid.uuid4()
+    t_app = harness2.add_task(project_id=project_id2, title="Migration check", status="pending")
+    approvals2 = ApprovalManager(log_repo=harness2.log_repo)
+    scheduler2 = TaskScheduler(
+        session_factory=harness2.session_factory(),
+        implementer=ImplementerAgent(DeterministicMockProvider()),
+        verifier=VerifierAgent(
+            VerificationRunner(command_runner=_ApprovalCommandRunner())  # type: ignore[arg-type]
+        ),
+        approval_manager=approvals2,
+        task_repo=harness2.task_repo,
+        log_repo=harness2.log_repo,
+    )
+    outcome2 = await scheduler2.run_project_tasks(project_id=project_id2, repo_root=repo)
+    assert outcome2.high_risk_gate_id is not None
+    assert t_app.status == "blocked"
+
+
+@pytest.mark.asyncio
+async def test_scheduler_retries_and_propagates_upstream_failure(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _init_git_repo(repo)
+    (repo / "tests").mkdir()
+    subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "setup"], cwd=repo, check=True, capture_output=True)
+
+    harness = _SchedulerHarness()
+    project_id = uuid.uuid4()
+    t_fail = harness.add_task(project_id=project_id, title="Failing task", status="pending")
+    t_downstream = harness.add_task(
+        project_id=project_id,
+        title="Downstream",
+        status="pending",
+        depends_on=[t_fail],
+    )
+
+    scheduler = TaskScheduler(
+        session_factory=harness.session_factory(),
+        implementer=ImplementerAgent(DeterministicMockProvider()),
+        verifier=VerifierAgent(
+            VerificationRunner(command_runner=_FailPytestRunner())  # type: ignore[arg-type]
+        ),
+        task_repo=harness.task_repo,
+        log_repo=harness.log_repo,
+        max_retries=1,
+    )
+
+    outcome = await scheduler.run_project_tasks(project_id=project_id, repo_root=repo)
+    assert outcome.all_completed is False
+    assert t_fail.status == "failed"
+    assert t_fail.retry_count == 1
+    assert t_downstream.status == "blocked"
+    assert t_fail.id in outcome.failed_task_ids
+    assert t_downstream.id in outcome.blocked_task_ids
