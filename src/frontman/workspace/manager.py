@@ -1,5 +1,6 @@
 import fnmatch
 import shutil
+import subprocess
 from pathlib import Path
 
 from pydantic import BaseModel
@@ -145,14 +146,12 @@ class WorkspaceManager:
         size = target.stat().st_size
         if size > self._max_file_bytes:
             raise WorkspaceError(
-                f"File exceeds maximum allowed size ({self._max_file_bytes} bytes): "
-                f"{relative_path}"
+                f"File exceeds maximum allowed size ({self._max_file_bytes} bytes): {relative_path}"
             )
         raw = target.read_bytes()
         if len(raw) > self._max_file_bytes:
             raise WorkspaceError(
-                f"File exceeds maximum allowed size ({self._max_file_bytes} bytes): "
-                f"{relative_path}"
+                f"File exceeds maximum allowed size ({self._max_file_bytes} bytes): {relative_path}"
             )
         if b"\x00" in raw:
             raise WorkspaceError(f"Binary or null-byte file is not permitted: {relative_path}")
@@ -190,6 +189,42 @@ class WorkspaceManager:
         return sorted(
             p.relative_to(root) for p in target.iterdir() if not self._is_protected_segment(p.name)
         )
+
+    def file_exists(self, workspace_root: Path, relative_path: str | Path) -> bool:
+        target = self.resolve_path(workspace_root, relative_path)
+        return target.is_file()
+
+    def get_diff_summary(self, workspace_root: Path, *, max_chars: int = 20000) -> str:
+        root = self.validate_workspace(workspace_root)
+        if not (root / ".git").exists():
+            return ""
+        status_proc = subprocess.run(
+            ["git", "status", "--short"],
+            cwd=str(root),
+            capture_output=True,
+            text=True,
+            shell=False,
+            check=False,
+        )
+        diff_proc = subprocess.run(
+            ["git", "diff", "--stat"],
+            cwd=str(root),
+            capture_output=True,
+            text=True,
+            shell=False,
+            check=False,
+        )
+        sections: list[str] = []
+        status_out = status_proc.stdout.strip()
+        if status_out:
+            sections.append(f"status:\n{status_out}")
+        diff_out = diff_proc.stdout.strip()
+        if diff_out:
+            sections.append(f"diff:\n{diff_out}")
+        combined = "\n\n".join(sections)
+        if len(combined) > max_chars:
+            return combined[:max_chars] + "\n...[truncated]"
+        return combined
 
     def get_metadata(self, workspace_root: Path) -> WorkspaceMetadata:
         root = self.validate_workspace(workspace_root)
