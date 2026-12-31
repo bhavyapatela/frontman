@@ -1,4 +1,5 @@
 import os
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -162,3 +163,20 @@ def test_binary_file_and_max_size_rejected(tmp_path: Path) -> None:
 
     with pytest.raises(WorkspaceError, match="maximum allowed size"):
         mgr.write_file(ws, "too_big.txt", "y" * 100)
+
+
+def test_file_exists_and_diff_summary(tmp_path: Path) -> None:
+    mgr = WorkspaceManager()
+    ws = mgr.create_workspace(tmp_path / "ws")
+    assert mgr.file_exists(ws, "missing.txt") is False
+    mgr.write_file(ws, "hello.txt", "world\n")
+    assert mgr.file_exists(ws, "hello.txt") is True
+
+    with pytest.raises(WorkspaceBoundaryError):
+        mgr.file_exists(ws, "../escape.txt")
+
+    assert mgr.get_diff_summary(ws) == ""
+
+    subprocess.run(["git", "init", "-b", "main"], cwd=ws, check=True, capture_output=True)
+    summary = mgr.get_diff_summary(ws)
+    assert "hello.txt" in summary
