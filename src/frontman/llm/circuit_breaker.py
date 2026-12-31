@@ -3,6 +3,8 @@ from collections.abc import Awaitable, Callable
 from enum import StrEnum
 from typing import ParamSpec, TypeVar
 
+from pydantic import BaseModel
+
 from frontman.llm.errors import LLMProviderError
 
 _P = ParamSpec("_P")
@@ -13,6 +15,15 @@ class CircuitState(StrEnum):
     CLOSED = "closed"
     OPEN = "open"
     HALF_OPEN = "half_open"
+
+
+class CircuitBreakerSnapshot(BaseModel):
+    provider_name: str
+    state: CircuitState
+    failure_count: int
+    failure_threshold: int
+    recovery_timeout_seconds: float
+    half_open_in_flight: bool
 
 
 class CircuitBreakerOpenError(LLMProviderError):
@@ -68,6 +79,20 @@ class CircuitBreaker:
             if self._clock() - self._opened_at >= self._recovery_timeout_seconds:
                 return CircuitState.HALF_OPEN
         return self._state
+
+    @property
+    def half_open_in_flight(self) -> bool:
+        return self._half_open_in_flight
+
+    def snapshot(self) -> CircuitBreakerSnapshot:
+        return CircuitBreakerSnapshot(
+            provider_name=self._provider_name,
+            state=self.state,
+            failure_count=self._failure_count,
+            failure_threshold=self._failure_threshold,
+            recovery_timeout_seconds=self._recovery_timeout_seconds,
+            half_open_in_flight=self._half_open_in_flight,
+        )
 
     def reset(self) -> None:
         self._state = CircuitState.CLOSED
