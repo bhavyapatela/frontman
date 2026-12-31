@@ -1,6 +1,7 @@
 from datetime import datetime
+from decimal import Decimal
 from enum import StrEnum
-from typing import Any
+from typing import Any, Literal
 from uuid import UUID, uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -9,8 +10,11 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 class AgentRole(StrEnum):
     PLANNER = "planner"
     ARCHITECT = "architect"
+    TASK_PLANNER = "task_planner"
     IMPLEMENTER = "implementer"
     VERIFIER = "verifier"
+    SECURITY_REVIEWER = "security_reviewer"
+    DELIVERY_COORDINATOR = "delivery_coordinator"
 
 
 class AgentStatus(StrEnum):
@@ -27,6 +31,7 @@ class ArtifactType(StrEnum):
     TASK_PLAN = "task_plan"
     IMPLEMENTATION = "implementation"
     VERIFICATION_EVIDENCE = "verification_evidence"
+    DELIVERY_REPORT = "delivery_report"
 
 
 class ErrorCategory(StrEnum):
