@@ -230,6 +230,27 @@ def _evaluate_python_command(binary: str, command: list[str]) -> SafetyEvaluatio
     )
 
 
+def _is_powershell_binary(binary: str) -> bool:
+    return binary in {"powershell", "pwsh", "powershell_ise"} or binary.startswith(
+        ("powershell", "pwsh")
+    )
+
+
+def _has_powershell_encoded_flag(args: list[str]) -> str | None:
+    for arg in args:
+        lowered = arg.lower()
+        if (
+            lowered == "-e"
+            or lowered == "-ec"
+            or lowered.startswith("-enc")
+            or lowered.startswith("-encodedcommand")
+            or lowered == "/enc"
+            or lowered.startswith("/encodedcommand")
+        ):
+            return arg
+    return None
+
+
 class SafetyPolicy:
     def evaluate_command(self, command: list[str]) -> SafetyEvaluation:
         if not command or not command[0].strip():
@@ -254,10 +275,30 @@ class SafetyPolicy:
                     reason=f"Access to secret file pattern '{secret_match}' is blocked.",
                     category="secret_protection",
                 )
+            if arg.startswith(("\\\\", "//")):
+                return SafetyEvaluation(
+                    decision=PolicyDecision.DENY,
+                    reason=f"UNC path '{arg}' is blocked.",
+                    category="path_escape",
+                )
 
         binary = command[0].lower().rsplit("/", 1)[-1].rsplit("\\", 1)[-1]
         if binary.endswith(".exe"):
             binary = binary[:-4]
+
+        if _is_powershell_binary(binary):
+            encoded_flag = _has_powershell_encoded_flag(command[1:])
+            if encoded_flag is not None:
+                return SafetyEvaluation(
+                    decision=PolicyDecision.DENY,
+                    reason=f"PowerShell encoded command flag '{encoded_flag}' is blocked.",
+                    category="shell_interpreter",
+                )
+            return SafetyEvaluation(
+                decision=PolicyDecision.DENY,
+                reason=f"Shell interpreter '{binary}' is blocked.",
+                category="shell_interpreter",
+            )
 
         if binary in _SHELL_INTERPRETERS:
             return SafetyEvaluation(

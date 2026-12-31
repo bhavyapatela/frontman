@@ -261,3 +261,43 @@ def test_docker_isolation_runner_fail_closed_and_command_flags(
 
     with pytest.raises(CommandDeniedError):
         unavail_runner.run(["curl", "https://example.com"], worktree_path=wt)
+
+
+def test_safety_blocks_powershell_encoded_flags_and_unc_paths() -> None:
+    policy = SafetyPolicy()
+
+    for cmd in (
+        ["powershell", "-enc", "SQBFAFgA"],
+        ["powershell", "-EncodedCommand", "SQBFAFgA"],
+        ["pwsh", "-e", "SQBFAFgA"],
+        ["pwsh.exe", "-EC", "SQBFAFgA"],
+        ["C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\PowerShell.exe", "-Enc", "abc"],
+        ["/usr/bin/pwsh", "-NoProfile", "-EncodedCommand", "abc"],
+        ["powershell", "/encodedcommand", "abc"],
+        ["POWERSHELL.EXE", "-Command", "Get-Date"],
+        ["pwsh", "-File", "script.ps1"],
+    ):
+        ev = policy.evaluate_command(cmd)
+        assert ev.decision == PolicyDecision.DENY
+        assert ev.category == "shell_interpreter"
+
+    for unc_cmd in (
+        ["pytest", r"\\server\share\test_evil.py"],
+        ["pytest", "//server/share/test_evil.py"],
+        [r"\\server\share\bin\tool.exe", "--help"],
+        ["//server/share/tool", "arg"],
+    ):
+        ev = policy.evaluate_command(unc_cmd)
+        assert ev.decision == PolicyDecision.DENY
+        assert ev.category == "path_escape"
+
+    # Non-UNC URLs keep their network_exfiltration category and normal flags stay allowed
+    url_ev = policy.evaluate_command(["curl", "https://example.com/path"])
+    assert url_ev.decision == PolicyDecision.DENY
+    assert url_ev.category == "network_exfiltration"
+
+    assert policy.evaluate_command(["pytest", "-k", "test_unc"]).decision == PolicyDecision.ALLOW
+    assert (
+        policy.evaluate_command(["git", "commit", "-m", "mention -e flag"]).decision
+        == PolicyDecision.ALLOW
+    )
