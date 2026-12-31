@@ -242,3 +242,19 @@ def config() -> None:
             "max_workflow_iterations": settings.max_workflow_iterations,
         }
     )
+
+
+@app.command("serve")
+def serve(
+    port: int = typer.Option(8000, "--port", min=1, max=65535, help="Local API port"),
+) -> None:
+    """Run the local HTTP API for the FRONTMAN Control Center."""
+    try:
+        import uvicorn
+
+        from frontman.api.app import create_app
+    except ImportError as exc:
+        typer.echo('Install the web extra with: pip install -e ".[web]"', err=True)
+        raise typer.Exit(1) from exc
+
+    uvicorn.run(create_app(), host="127.0.0.1", port=port, log_level="info")

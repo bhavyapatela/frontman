@@ -15,6 +15,10 @@ The configured `.venv` Python launchers remain unusable, but the PostgreSQL 18 p
 
 The focused tests were run with `--basetemp=.pytest-work`; generated temporary worktrees were removed after execution. Do not treat the failing scheduler regression or unavailable database checks as verified.
 
+## Control Center API Check
+
+The optional API source and CLI entry point pass Ruff and Python bytecode compilation. The API contract test uses `pytest.importorskip("fastapi")` and skipped in this environment. Installing `fastapi` and `uvicorn[standard]` into the existing site-packages target failed because `pypi.org` could not be resolved. Retry `python -m pip install -e ".[web]"` when package-index access is available, then run `pytest -v tests/test_api_contract.py` and exercise `frontman serve` against a disposable PostgreSQL database.
+
 ## Sandbox Execution Constraints
 In this agent execution environment:
 - **Executable:** `.venv\Scripts\ruff.exe` (lint + format check) and `git`.

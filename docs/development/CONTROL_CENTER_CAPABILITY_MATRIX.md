@@ -6,6 +6,8 @@ FRONTMAN currently exposes project and workflow operations through `FactoryOrche
 
 The Control Center must call the existing orchestrator for workflow changes and read persisted records for observability. It must not create a second store or infer successful stages from UI actions.
 
+The first API adapter slice now exists in `src/frontman/api/app.py`: it provides loopback service routes for overview, projects, idea submission, workflow runs, tasks, approvals, artifacts, logs, recovery, and delivery. The optional `.[web]` dependencies could not be installed in the current environment because package-index DNS/network access is unavailable, so HTTP runtime verification is pending.
+
 ## Capability matrix
 
 | Control Center feature | Existing backend support | HTTP/API support before Control Center | Additional work |

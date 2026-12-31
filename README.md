@@ -52,6 +52,17 @@ frontman recover PROJECT_UUID
 
 Other commands include `inspect`, `reject`, `config`, and `doctor`. A workflow can pause at a human approval gate. Inspect its pending gates, resolve the gate, then run the project again. The final delivery gate must be approved before delivery.
 
+## Control Center API
+
+The optional local HTTP API exposes persisted project, workflow, task, approval, artifact, and log data to the Control Center. Install the web extra and start the service from the repository environment:
+
+```powershell
+python -m pip install -e ".[web]"
+frontman serve --port 8000
+```
+
+The service binds to `127.0.0.1` and its OpenAPI reference is available at `http://127.0.0.1:8000/docs`. Workflow mutations call `FactoryOrchestrator`; the API does not maintain a separate database. Live agent presence and event streaming are not available yet.
+
 ## Testing
 
 Use a dedicated disposable PostgreSQL database for database tests. Set `TEST_DATABASE_URL` explicitly; never point migration downgrade tests at a development database.

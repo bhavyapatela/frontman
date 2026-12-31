@@ -60,6 +60,7 @@ def test_cli_subcommands_registered() -> None:
         "recover",
         "config",
         "doctor",
+        "serve",
     ):
         assert command in result.output
 
