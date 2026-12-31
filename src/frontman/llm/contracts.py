@@ -1,3 +1,4 @@
+import uuid
 from enum import StrEnum
 from typing import Any
 
@@ -22,6 +23,30 @@ class LLMRequest(BaseModel):
     max_tokens: int = Field(default=2048, gt=0)
     response_schema: type[BaseModel] | None = None
     metadata: dict[str, Any] = Field(default_factory=dict)
+
+    @property
+    def agent_role(self) -> str:
+        raw = self.metadata.get("agent_role")
+        if raw is None:
+            return "unknown"
+        value = str(raw).strip()
+        return value or "unknown"
+
+    @property
+    def task_id(self) -> uuid.UUID | None:
+        raw = self.metadata.get("task_id")
+        if isinstance(raw, uuid.UUID):
+            return raw
+        if isinstance(raw, str):
+            try:
+                return uuid.UUID(raw)
+            except ValueError:
+                return None
+        return None
+
+    def with_metadata(self, **extra: Any) -> "LLMRequest":
+        merged = {**self.metadata, **extra}
+        return self.model_copy(update={"metadata": merged})
 
 
 class LLMResponse(BaseModel):
