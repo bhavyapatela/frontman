@@ -4,6 +4,8 @@ from typing import Any
 
 import pytest
 
+from frontman.agents.contracts import AgentContext, SecurityReviewInput, VerificationDecision
+from frontman.agents.security_reviewer import SecurityReviewerAgent
 from frontman.security import (
     AuditSeverity,
     SecurityAuditEvent,
@@ -139,3 +141,69 @@ def test_high_risk_gate_and_command_runner_audit_hook(tmp_path: Path) -> None:
     assert service.events[0].severity == AuditSeverity.CRITICAL
     assert service.requires_high_risk_gate() is True
     assert service.should_block_workflow() is True
+
+
+@pytest.mark.asyncio
+async def test_security_reviewer_detects_yaml_unsafe_load_and_unc_paths(tmp_path: Path) -> None:
+    (tmp_path / "clean.py").write_text(
+        "\n".join(
+            [
+                "// regular comment should not be flagged as UNC",
+                'API_URL = "https://example.com/api/v1"',
+                "import yaml",
+                "data = yaml.load('k: v', Loader=yaml.SafeLoader)",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    (tmp_path / "bad_yaml.py").write_text(
+        "import yaml\ndata = yaml.unsafe_load('!!python/object/apply:os.system [\"id\"]')\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "unc_refs.py").write_text(
+        "\n".join(
+            [
+                r'WIN_SHARE = r"\\fileserver\share\secrets.txt"',
+                'POSIX_UNC = "//fileserver/admin$/dump.bin"',
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    audit = SecurityAuditService()
+    reviewer = SecurityReviewerAgent(audit_service=audit)
+    ctx = AgentContext(project_id=uuid.uuid4(), task_id=uuid.uuid4())
+
+    clean_out = await reviewer.run(
+        SecurityReviewInput(
+            context=ctx,
+            instructions="Review https://example.com integration cleanly",
+            worktree_path=str(tmp_path),
+            changed_files=["clean.py"],
+        )
+    )
+    assert clean_out.decision == VerificationDecision.PASS
+    assert clean_out.findings == []
+
+    bad_out = await reviewer.run(
+        SecurityReviewInput(
+            context=ctx,
+            instructions=r"Also inspect \\corp-nas\share\dropzone",
+            worktree_path=str(tmp_path),
+            changed_files=["bad_yaml.py", "unc_refs.py", "//corp-nas/share/evil.py"],
+        )
+    )
+    assert bad_out.decision == VerificationDecision.FAIL
+    messages = "\n".join(f.message for f in bad_out.findings)
+    assert "yaml_unsafe_load" in messages
+    assert "unc_path" in messages
+    assert "Blocked path or secret file referenced" in messages
+    assert any(f.location == "instructions" and "unc_path" in f.message for f in bad_out.findings)
+    assert any(f.location == "//corp-nas/share/evil.py" for f in bad_out.findings)
+
+
+def test_security_audit_service_resolves_default_repository() -> None:
+    service = SecurityAuditService()
+    repo = service._resolve_repository()
+    assert repo is not None
+    assert service._resolve_repository() is repo

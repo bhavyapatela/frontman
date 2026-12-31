@@ -3,7 +3,7 @@ from collections import deque
 from collections.abc import Sequence
 from datetime import UTC, datetime
 from enum import StrEnum
-from typing import Any, Protocol
+from typing import Any, Protocol, cast
 
 from pydantic import BaseModel, Field
 
@@ -131,8 +131,9 @@ class SecurityAuditService:
 
             repo_cls = getattr(repositories, "SecurityAuditLogRepository", None)
             if repo_cls is not None:
-                self._repository = repo_cls()
-                return self._repository
+                resolved = cast(SecurityAuditLogRepositoryProtocol, repo_cls())
+                self._repository = resolved
+                return resolved
         except ImportError:
             return None
         return None
