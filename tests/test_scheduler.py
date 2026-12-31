@@ -527,3 +527,177 @@ async def test_scheduler_retries_and_propagates_upstream_failure(tmp_path: Path)
     assert t_fail.id in outcome.failed_task_ids
     assert t_downstream.id in outcome.blocked_task_ids
 
+
+@pytest.mark.asyncio
+async def test_scheduler_high_risk_pause_and_resume_after_approval(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _init_git_repo(repo)
+    (repo / "tests").mkdir()
+    (repo / "src").mkdir()
+    (repo / "pyproject.toml").write_text("[tool.ruff]\n[tool.mypy]\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "setup"], cwd=repo, check=True, capture_output=True)
+
+    harness = _SchedulerHarness()
+    project_id = uuid.uuid4()
+    t_risk = harness.add_task(project_id=project_id, title="Risky task", status="pending")
+    t_next = harness.add_task(
+        project_id=project_id,
+        title="Follow-up task",
+        status="pending",
+        depends_on=[t_risk],
+    )
+
+    provider = DeterministicMockProvider(
+        responses=[
+            _ImplementerPayload(
+                changed_files=["src/risky.py"],
+                summary="Initial risky draft",
+                blockers=[],
+                file_edits=[
+                    FileEdit(
+                        path="src/risky.py",
+                        content="import subprocess\nsubprocess.run('ls', shell=True)\n",
+                        action="create",
+                    )
+                ],
+            ),
+            _ImplementerPayload(
+                changed_files=["src/risky.py"],
+                summary="Safe rewrite",
+                blockers=[],
+                file_edits=[
+                    FileEdit(
+                        path="src/risky.py",
+                        content="def safe_run() -> str:\n    return 'ok'\n",
+                        action="create",
+                    )
+                ],
+            ),
+            _ImplementerPayload(
+                changed_files=["src/followup.py"],
+                summary="Follow-up",
+                blockers=[],
+                file_edits=[
+                    FileEdit(
+                        path="src/followup.py",
+                        content="FOLLOWUP = True\n",
+                        action="create",
+                    )
+                ],
+            ),
+        ]
+    )
+
+    wt_mgr = GitWorktreeManager()
+    audit = SecurityAuditService()
+    approvals = ApprovalManager(audit_service=audit, log_repo=harness.log_repo)
+    verification_runner = VerificationRunner(command_runner=_PassCommandRunner())  # type: ignore[arg-type]
+    scheduler = TaskScheduler(
+        session_factory=harness.session_factory(),
+        implementer=ImplementerAgent(
+            provider,
+            workspace_manager=WorkspaceManager(),
+            worktree_manager=wt_mgr,
+        ),
+        verifier=VerifierAgent(verification_runner),
+        security_reviewer=SecurityReviewerAgent(audit_service=audit),
+        worktree_manager=wt_mgr,
+        integrator=IntegrationCoordinator(worktree_mgr=wt_mgr, verifier=verification_runner),
+        approval_manager=approvals,
+        audit_service=audit,
+        task_repo=harness.task_repo,
+        log_repo=harness.log_repo,
+    )
+
+    first = await scheduler.run_project_tasks(project_id=project_id, repo_root=repo)
+    assert first.high_risk_gate_id is not None
+    assert first.all_completed is False
+    assert t_risk.status == "blocked"
+    assert t_next.status == "pending"
+
+    approvals.resolve_gate(
+        harness.session,
+        gate_id=first.high_risk_gate_id,
+        approved=True,
+        feedback="Approved with safe rewrite",
+    )
+
+    resumed = await scheduler.run_project_tasks(
+        project_id=project_id,
+        repo_root=repo,
+        high_risk_approved=True,
+    )
+    assert resumed.all_completed is True
+    assert resumed.high_risk_gate_id is None
+    assert set(resumed.completed_task_ids) == {t_risk.id, t_next.id}
+    assert any(log.action == "high_risk_task_resumed" for log in harness.logs)
+
+
+@pytest.mark.asyncio
+async def test_scheduler_parallel_execution_reuses_existing_worktrees(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _init_git_repo(repo)
+    (repo / "tests").mkdir()
+    (repo / "src").mkdir()
+    (repo / "pyproject.toml").write_text("[tool.ruff]\n[tool.mypy]\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "setup"], cwd=repo, check=True, capture_output=True)
+
+    wt_mgr = GitWorktreeManager()
+    wt_mgr.ensure_integration_branch(repo)
+
+    harness = _SchedulerHarness()
+    project_id = uuid.uuid4()
+    t1 = harness.add_task(project_id=project_id, title="Pre-existing WT", status="pending")
+    t2 = harness.add_task(project_id=project_id, title="Fresh WT", status="pending")
+    t3 = harness.add_task(project_id=project_id, title="Second Fresh WT", status="pending")
+
+    # Pre-create t1's worktree to verify idempotent reuse under concurrent execution
+    wt_mgr.create_worktree(repo, str(t1.id), base_branch="frontman/integration")
+
+    provider = DeterministicMockProvider(
+        responses=[
+            _ImplementerPayload(
+                changed_files=["src/pre.py"],
+                summary="Pre",
+                blockers=[],
+                file_edits=[FileEdit(path="src/pre.py", content="PRE = 1\n", action="create")],
+            ),
+            _ImplementerPayload(
+                changed_files=["src/fresh1.py"],
+                summary="Fresh1",
+                blockers=[],
+                file_edits=[FileEdit(path="src/fresh1.py", content="F1 = 1\n", action="create")],
+            ),
+            _ImplementerPayload(
+                changed_files=["src/fresh2.py"],
+                summary="Fresh2",
+                blockers=[],
+                file_edits=[FileEdit(path="src/fresh2.py", content="F2 = 2\n", action="create")],
+            ),
+        ]
+    )
+
+    verification_runner = VerificationRunner(command_runner=_PassCommandRunner())  # type: ignore[arg-type]
+    scheduler = TaskScheduler(
+        session_factory=harness.session_factory(),
+        implementer=ImplementerAgent(
+            provider,
+            workspace_manager=WorkspaceManager(),
+            worktree_manager=wt_mgr,
+        ),
+        verifier=VerifierAgent(verification_runner),
+        security_reviewer=SecurityReviewerAgent(),
+        worktree_manager=wt_mgr,
+        integrator=IntegrationCoordinator(worktree_mgr=wt_mgr, verifier=verification_runner),
+        task_repo=harness.task_repo,
+        log_repo=harness.log_repo,
+        max_concurrency=3,
+    )
+
+    outcome = await scheduler.run_project_tasks(project_id=project_id, repo_root=repo)
+    assert outcome.all_completed is True
+    assert set(outcome.completed_task_ids) == {t1.id, t2.id, t3.id}

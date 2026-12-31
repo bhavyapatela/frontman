@@ -27,7 +27,11 @@ from frontman.agents.security_reviewer import SecurityReviewerAgent
 from frontman.agents.verifier import VerifierAgent
 from frontman.core.errors import WorkflowError
 from frontman.db.models import Task
-from frontman.db.repositories import ExecutionLogRepository, TaskRepository
+from frontman.db.repositories import (
+    ApprovalGateRepository,
+    ExecutionLogRepository,
+    TaskRepository,
+)
 from frontman.db.session import session_scope
 from frontman.orchestrator.approvals import ApprovalManager, GateType
 from frontman.orchestrator.artifacts import ArtifactService
@@ -120,6 +124,8 @@ class TaskScheduler:
         self._artifact_service = artifact_service
         self._context_manager = context_manager or ContextManager()
         self._task_repo = task_repo or TaskRepository()
+        self._gate_repo = ApprovalGateRepository()
+        self._worktree_lock = asyncio.Lock()
         self._max_concurrency = max_concurrency
         self._max_retries = max_retries
 
@@ -156,12 +162,13 @@ class TaskScheduler:
         repo_root: Path,
         integration_branch: str,
     ) -> WorktreeInfo:
-        wt_info = await asyncio.to_thread(
-            self._worktree_mgr.create_worktree,
-            repo_root,
-            str(task.id),
-            integration_branch,
-        )
+        async with self._worktree_lock:
+            wt_info = await asyncio.to_thread(
+                self._worktree_mgr.create_worktree,
+                repo_root,
+                str(task.id),
+                integration_branch,
+            )
         with session_scope(self._session_factory) as session:
             transition_task_status(
                 session,
@@ -293,6 +300,37 @@ class TaskScheduler:
             )
         except ApprovalRequiredError as exc:
             reason = f"Verification command requires approval: {exc}"
+            if not high_risk_approved:
+                gate_id = self._escalate_high_risk(task, reason=reason)
+                return None, _TaskStepResult(
+                    task_id=task.id,
+                    final_status="blocked",
+                    high_risk_gate_id=gate_id,
+                    high_risk_reason=reason,
+                )
+            with session_scope(self._session_factory) as session:
+                failed = fail_task(
+                    session,
+                    task.id,
+                    reason,
+                    max_retries=self._max_retries,
+                    log_repo=self._log_repo,
+                )
+                return None, _TaskStepResult(task_id=task.id, final_status=failed.status)
+
+        approval_errors = [
+            err.message for err in verify_out.errors if "requires approval" in err.message.lower()
+        ]
+        if (
+            verify_out.status == AgentStatus.BLOCKED
+            or verify_out.decision == VerificationDecision.BLOCKED
+            or approval_errors
+        ):
+            reason = (
+                "; ".join(approval_errors)
+                or "; ".join(err.message for err in verify_out.errors)
+                or "Verification requires approval."
+            )
             if not high_risk_approved:
                 gate_id = self._escalate_high_risk(task, reason=reason)
                 return None, _TaskStepResult(
@@ -724,6 +762,34 @@ class TaskScheduler:
         while True:
             wave_tasks: list[_TaskSnapshot] = []
             with session_scope(self._session_factory) as session:
+                if one_shot_high_risk_approved:
+                    approved_task_ids = {
+                        gate.task_id
+                        for gate in self._gate_repo.list_for_project(session, project_id)
+                        if gate.gate_type == GateType.HIGH_RISK.value
+                        and gate.status == "approved"
+                        and gate.task_id is not None
+                    }
+                    if approved_task_ids:
+                        for task in self._task_repo.list_for_project(session, project_id):
+                            if task.status == "blocked" and task.id in approved_task_ids:
+                                transition_task_status(
+                                    session,
+                                    task.id,
+                                    expected_from="blocked",
+                                    to_status="pending",
+                                    clear_claim=True,
+                                )
+                                self._log_repo.append(
+                                    session,
+                                    project_id=project_id,
+                                    task_id=task.id,
+                                    agent_role="scheduler",
+                                    action="high_risk_task_resumed",
+                                    status="pending",
+                                    details={"high_risk_approved": True},
+                                )
+
                 propagate_blocked_dependents(
                     session,
                     project_id,
