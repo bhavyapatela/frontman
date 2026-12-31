@@ -64,6 +64,7 @@ class Project(Base):
         back_populates="project"
     )
     security_audit_logs: Mapped[list["SecurityAuditLog"]] = relationship(back_populates="project")
+    delivery_reports: Mapped[list["DeliveryReport"]] = relationship(back_populates="project")
 
 
 class Artifact(Base):
@@ -279,3 +280,33 @@ class SecurityAuditLog(Base):
     )
 
     project: Mapped["Project"] = relationship(back_populates="security_audit_logs")
+
+
+class DeliveryReport(Base):
+    __tablename__ = "delivery_reports"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    project_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("projects.id", ondelete="RESTRICT"), nullable=False
+    )
+    run_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("workflow_runs.id", ondelete="RESTRICT"), nullable=True
+    )
+    artifact_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("artifacts.id", ondelete="RESTRICT"), nullable=True
+    )
+    summary: Mapped[str] = mapped_column(Text, nullable=False)
+    total_tasks: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    completed_tasks: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    total_tokens: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    estimated_cost_usd: Mapped[Decimal] = mapped_column(
+        Numeric(12, 6), nullable=False, default=Decimal("0.000000")
+    )
+    report_payload: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, default=dict)
+    checksum: Mapped[str] = mapped_column(String(128), nullable=False)
+    approved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    project: Mapped["Project"] = relationship(back_populates="delivery_reports")
