@@ -112,6 +112,20 @@ class ArtifactSummary(BaseModel):
     created_at: datetime
 
 
+class ArtifactDetail(ArtifactSummary):
+    content: str
+
+
+class CheckpointSummary(BaseModel):
+    id: uuid.UUID
+    run_id: uuid.UUID
+    project_id: uuid.UUID
+    step_index: int
+    stage: str
+    checksum: str
+    created_at: datetime
+
+
 class TokenUsageSummary(BaseModel):
     id: uuid.UUID
     project_id: uuid.UUID
@@ -893,6 +907,71 @@ class FactoryOrchestrator:
                     created_at=art.created_at or self._utcnow(),
                 )
                 for art in artifacts
+            ]
+
+    def get_artifact(
+        self,
+        project_id: uuid.UUID,
+        artifact_id: uuid.UUID,
+        *,
+        verify_checksum: bool = True,
+    ) -> ArtifactDetail:
+        with self._session() as session:
+            self._require_project(session, project_id)
+            artifact = self._artifact_service.get_artifact(session, artifact_id)
+            if artifact is None or artifact.project_id != project_id:
+                raise DatabaseError(
+                    f"Artifact {artifact_id} not found for project {project_id}.",
+                    code="ARTIFACT_NOT_FOUND",
+                    recoverable=False,
+                    context={
+                        "project_id": str(project_id),
+                        "artifact_id": str(artifact_id),
+                    },
+                )
+            integrity = (
+                self._artifact_service.verify_integrity(artifact) if verify_checksum else None
+            )
+            return ArtifactDetail(
+                id=artifact.id,
+                project_id=artifact.project_id,
+                type=artifact.type,
+                version=artifact.version,
+                checksum=artifact.checksum,
+                is_approved=artifact.is_approved,
+                integrity_valid=integrity,
+                created_at=artifact.created_at or self._utcnow(),
+                content=artifact.content,
+            )
+
+    def list_checkpoints(
+        self,
+        project_id: uuid.UUID,
+        *,
+        run_id: uuid.UUID | None = None,
+        limit: int = 100,
+    ) -> list[CheckpointSummary]:
+        if not 1 <= limit <= 1000:
+            raise ValueError("limit must be between 1 and 1000")
+        with self._session() as session:
+            self._require_project(session, project_id)
+            checkpoints = self._checkpoint_repo.list_for_project(
+                session,
+                project_id,
+                run_id=run_id,
+                limit=limit,
+            )
+            return [
+                CheckpointSummary(
+                    id=cp.id,
+                    run_id=cp.run_id,
+                    project_id=cp.project_id,
+                    step_index=cp.step_index,
+                    stage=cp.stage,
+                    checksum=cp.checksum,
+                    created_at=cp.created_at or self._utcnow(),
+                )
+                for cp in checkpoints
             ]
 
     def list_usage(self, project_id: uuid.UUID, *, limit: int = 500) -> list[TokenUsageSummary]:
