@@ -83,3 +83,82 @@ def test_remove_workspace_requires_explicit_confirm(tmp_path: Path) -> None:
 
     mgr.remove_workspace(ws, confirm=True)
     assert not mgr.exists(ws)
+
+
+def test_nested_symlink_escape_for_nonexistent_target_blocked(tmp_path: Path) -> None:
+    mgr = WorkspaceManager()
+    ws = mgr.create_workspace(tmp_path / "ws")
+    outside_dir = tmp_path / "outside_dir"
+    outside_dir.mkdir()
+
+    escape_dir = ws / "linked_dir"
+    try:
+        os.symlink(outside_dir, escape_dir, target_is_directory=True)
+    except OSError:
+        pytest.skip("Symlink creation requires elevated privileges on this Windows host")
+
+    with pytest.raises(WorkspaceBoundaryError):
+        mgr.resolve_path(ws, "linked_dir/nested_new/secret.txt")
+
+    with pytest.raises(WorkspaceBoundaryError):
+        mgr.write_file(ws, "linked_dir/nested_new/secret.txt", "blocked")
+
+
+def test_nested_secret_patterns_blocked(tmp_path: Path) -> None:
+    mgr = WorkspaceManager()
+    ws = mgr.create_workspace(tmp_path / "ws")
+    (ws / "sub").mkdir()
+    (ws / "sub" / ".env.local").write_text("SECRET=1", encoding="utf-8")
+    (ws / "certs").mkdir()
+    (ws / "certs" / "server.pem").write_text("pem", encoding="utf-8")
+    (ws / "keys").mkdir()
+    (ws / "keys" / "app.key").write_text("key", encoding="utf-8")
+    (ws / "ssh").mkdir()
+    (ws / "ssh" / "id_rsa").write_text("rsa", encoding="utf-8")
+    (ws / "ssh" / "id_ed25519").write_text("ed", encoding="utf-8")
+    (ws / "cfg").mkdir()
+    (ws / "cfg" / "secrets.json").write_text("{}", encoding="utf-8")
+    (ws / "nested" / ".git").mkdir(parents=True)
+    (ws / "nested" / ".git" / "config").write_text("", encoding="utf-8")
+
+    blocked_paths = [
+        ".env",
+        ".env.production",
+        "sub/.env.local",
+        "certs/server.pem",
+        "keys/app.key",
+        "ssh/id_rsa",
+        "ssh/id_ed25519",
+        "cfg/secrets.json",
+        "nested/.git/config",
+    ]
+    for rel in blocked_paths:
+        with pytest.raises(WorkspaceBoundaryError):
+            mgr.resolve_path(ws, rel)
+
+    assert mgr.list_dir(ws, "sub") == []
+    assert mgr.list_dir(ws, "certs") == []
+    assert mgr.list_dir(ws, "cfg") == []
+
+
+def test_binary_file_and_max_size_rejected(tmp_path: Path) -> None:
+    mgr = WorkspaceManager(max_file_bytes=64)
+    ws = mgr.create_workspace(tmp_path / "ws")
+
+    binary_path = ws / "bin.dat"
+    binary_path.write_bytes(b"abc\x00def")
+    with pytest.raises(WorkspaceError, match="Binary or null-byte"):
+        mgr.read_file(ws, "bin.dat")
+
+    invalid_utf8 = ws / "bad_utf8.txt"
+    invalid_utf8.write_bytes(b"\xff\xfe\xfd")
+    with pytest.raises(WorkspaceError, match="UTF-8"):
+        mgr.read_file(ws, "bad_utf8.txt")
+
+    large_path = ws / "large.txt"
+    large_path.write_text("x" * 100, encoding="utf-8")
+    with pytest.raises(WorkspaceError, match="maximum allowed size"):
+        mgr.read_file(ws, "large.txt")
+
+    with pytest.raises(WorkspaceError, match="maximum allowed size"):
+        mgr.write_file(ws, "too_big.txt", "y" * 100)
