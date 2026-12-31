@@ -9,7 +9,27 @@ from frontman.orchestrator.artifacts import (
     ArtifactRecord,
     ArtifactService,
 )
-from frontman.orchestrator.claiming import claim_next_tasks
+from frontman.orchestrator.claiming import (
+    TASK_TRANSITIONS,
+    VALID_TASK_STATUSES,
+    claim_next_tasks,
+    complete_task,
+    fail_task,
+    propagate_blocked_dependents,
+    release_claim,
+    transition_task_status,
+)
+from frontman.orchestrator.factory import (
+    ArtifactSummary,
+    DeliveryOutcome,
+    FactoryOrchestrator,
+    GateSummary,
+    LogEntrySummary,
+    ProjectInspection,
+    ProjectSummary,
+    TaskSummary,
+    WorkflowProgress,
+)
 from frontman.orchestrator.graph import (
     TRANSITION_TABLE,
     FrontmanStateGraph,
@@ -17,7 +37,8 @@ from frontman.orchestrator.graph import (
     validate_transition,
 )
 from frontman.orchestrator.integrator import IntegrationCoordinator, IntegrationResult
-from frontman.orchestrator.recovery import RecoveryAction, RecoveryManager
+from frontman.orchestrator.recovery import RecoveryAction, RecoveryManager, RecoveryPlan
+from frontman.orchestrator.scheduler import TaskScheduleOutcome, TaskScheduler
 from frontman.orchestrator.state import (
     WorkflowStage,
     WorkflowState,
@@ -27,23 +48,42 @@ from frontman.orchestrator.workflow import FrontmanWorkflow
 
 __all__ = [
     "ARTIFACT_LIFECYCLE_ORDER",
+    "TASK_TRANSITIONS",
     "TRANSITION_TABLE",
+    "VALID_TASK_STATUSES",
     "ApprovalError",
     "ApprovalGateRecord",
     "ApprovalManager",
     "ArtifactRecord",
     "ArtifactService",
+    "ArtifactSummary",
+    "DeliveryOutcome",
+    "FactoryOrchestrator",
     "FrontmanStateGraph",
     "FrontmanWorkflow",
+    "GateSummary",
     "GateType",
     "IntegrationCoordinator",
     "IntegrationResult",
+    "LogEntrySummary",
+    "ProjectInspection",
+    "ProjectSummary",
     "RecoveryAction",
     "RecoveryManager",
+    "RecoveryPlan",
+    "TaskScheduleOutcome",
+    "TaskScheduler",
+    "TaskSummary",
+    "WorkflowProgress",
     "WorkflowStage",
     "WorkflowState",
     "claim_next_tasks",
+    "complete_task",
     "compute_checkpoint_checksum",
+    "fail_task",
+    "propagate_blocked_dependents",
+    "release_claim",
     "route_next_stage",
+    "transition_task_status",
     "validate_transition",
 ]
