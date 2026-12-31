@@ -1,7 +1,21 @@
 import subprocess
+import threading
 from pathlib import Path
 
 from pydantic import BaseModel
+
+_REPO_LOCKS_GUARD = threading.Lock()
+_REPO_LOCKS: dict[Path, threading.Lock] = {}
+
+
+def _get_repo_lock(repo_root: Path) -> threading.Lock:
+    key = repo_root.resolve()
+    with _REPO_LOCKS_GUARD:
+        lock = _REPO_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _REPO_LOCKS[key] = lock
+        return lock
 
 
 class WorktreeError(Exception):
@@ -23,6 +37,8 @@ class GitWorktreeManager:
             cwd=str(repo_root),
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             shell=False,
             check=False,
         )
@@ -41,11 +57,14 @@ class GitWorktreeManager:
     ) -> WorktreeInfo:
         wt_path = self.worktree_path_for(repo_root, task_id)
         branch = self.branch_name_for(task_id)
-        if wt_path.exists():
+        with _get_repo_lock(repo_root):
+            if wt_path.exists():
+                return self.inspect_worktree(repo_root, task_id)
+            wt_path.parent.mkdir(parents=True, exist_ok=True)
+            self._run_git(
+                repo_root, ["worktree", "add", "-b", branch, str(wt_path), base_branch]
+            )
             return self.inspect_worktree(repo_root, task_id)
-        wt_path.parent.mkdir(parents=True, exist_ok=True)
-        self._run_git(repo_root, ["worktree", "add", "-b", branch, str(wt_path), base_branch])
-        return self.inspect_worktree(repo_root, task_id)
 
     def inspect_worktree(self, repo_root: Path, task_id: str) -> WorktreeInfo:
         wt_path = self.worktree_path_for(repo_root, task_id)
@@ -62,16 +81,18 @@ class GitWorktreeManager:
         )
 
     def remove_worktree(self, repo_root: Path, task_id: str, *, force: bool = False) -> None:
-        info = self.inspect_worktree(repo_root, task_id)
-        if info.is_dirty and not force:
-            raise WorktreeError(
-                f"Worktree for task {task_id} has uncommitted changes; preserving for inspection."
-            )
-        args = ["worktree", "remove"]
-        if force:
-            args.append("--force")
-        args.append(str(info.path))
-        self._run_git(repo_root, args)
+        with _get_repo_lock(repo_root):
+            info = self.inspect_worktree(repo_root, task_id)
+            if info.is_dirty and not force:
+                raise WorktreeError(
+                    f"Worktree for task {task_id} has uncommitted changes; "
+                    "preserving for inspection."
+                )
+            args = ["worktree", "remove"]
+            if force:
+                args.append("--force")
+            args.append(str(info.path))
+            self._run_git(repo_root, args)
 
     def list_worktrees(self, repo_root: Path) -> list[WorktreeInfo]:
         output = self._run_git(repo_root, ["worktree", "list", "--porcelain"]).stdout
@@ -168,31 +189,32 @@ class GitWorktreeManager:
     def cleanup_merged_worktrees(
         self, repo_root: Path, target_branch: str = "frontman/integration"
     ) -> list[str]:
-        self._run_git(repo_root, ["rev-parse", "--verify", target_branch])
-        merged_output = self._run_git(repo_root, ["branch", "--merged", target_branch]).stdout
-        merged_branches = {
-            line.lstrip("*+ ").strip() for line in merged_output.splitlines() if line.strip()
-        }
+        with _get_repo_lock(repo_root):
+            self._run_git(repo_root, ["rev-parse", "--verify", target_branch])
+            merged_output = self._run_git(repo_root, ["branch", "--merged", target_branch]).stdout
+            merged_branches = {
+                line.lstrip("*+ ").strip() for line in merged_output.splitlines() if line.strip()
+            }
 
-        repo_resolved = repo_root.resolve()
-        removed: list[str] = []
-        for info in self.list_worktrees(repo_root):
-            if info.path.resolve() == repo_resolved:
-                continue
-            if not info.branch_name.startswith("frontman/task-"):
-                continue
-            if info.branch_name == target_branch:
-                continue
-            if info.branch_name not in merged_branches:
-                continue
-            if info.is_dirty:
-                continue
+            repo_resolved = repo_root.resolve()
+            removed: list[str] = []
+            for info in self.list_worktrees(repo_root):
+                if info.path.resolve() == repo_resolved:
+                    continue
+                if not info.branch_name.startswith("frontman/task-"):
+                    continue
+                if info.branch_name == target_branch:
+                    continue
+                if info.branch_name not in merged_branches:
+                    continue
+                if info.is_dirty:
+                    continue
 
-            self._run_git(repo_root, ["worktree", "remove", str(info.path)])
-            self._run_git(repo_root, ["branch", "-D", info.branch_name])
-            removed.append(info.branch_name)
+                self._run_git(repo_root, ["worktree", "remove", str(info.path)])
+                self._run_git(repo_root, ["branch", "-D", info.branch_name])
+                removed.append(info.branch_name)
 
-        return removed
+            return removed
 
     def ensure_integration_branch(
         self,
@@ -200,7 +222,10 @@ class GitWorktreeManager:
         base_branch: str = "main",
         integration_branch: str = "frontman/integration",
     ) -> str:
-        existing = self._run_git(repo_root, ["branch", "--list", integration_branch]).stdout.strip()
-        if not existing:
-            self._run_git(repo_root, ["branch", integration_branch, base_branch])
-        return integration_branch
+        with _get_repo_lock(repo_root):
+            existing = self._run_git(
+                repo_root, ["branch", "--list", integration_branch]
+            ).stdout.strip()
+            if not existing:
+                self._run_git(repo_root, ["branch", integration_branch, base_branch])
+            return integration_branch
