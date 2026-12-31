@@ -1,3 +1,5 @@
+import concurrent.futures
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -124,3 +126,67 @@ def test_list_commit_and_cleanup_merged_worktrees(
     assert wt2.path.exists()
     assert mgr.inspect_worktree(repo, "t2").is_dirty is True
     assert wt3.path.exists()
+
+
+def test_create_worktree_idempotent_and_crash_recovery(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _init_repo(repo)
+
+    mgr = GitWorktreeManager()
+    first = mgr.create_worktree(repo, "crash-t1")
+    assert first.branch_name == "frontman/task-crash-t1"
+
+    # Idempotent call on existing valid worktree returns same WorktreeInfo
+    second = mgr.create_worktree(repo, "crash-t1")
+    assert second.path == first.path
+    assert second.head_commit == first.head_commit
+
+    # Commit a change on the branch, then simulate a crashed removal of the worktree directory
+    (first.path / "saved.txt").write_text("important\n", encoding="utf-8")
+    saved_sha = mgr.commit_changes(first.path, "feat: save progress")
+    assert saved_sha is not None
+
+    shutil.rmtree(first.path)
+    assert not first.path.exists()
+
+    # Re-creating attaches the existing branch after pruning stale metadata
+    reattached = mgr.create_worktree(repo, "crash-t1")
+    assert reattached.path == first.path
+    assert reattached.head_commit == saved_sha
+    assert (reattached.path / "saved.txt").read_text(encoding="utf-8") == "important\n"
+
+    # Empty leftover directory (no .git, unregistered) is cleaned and replaced
+    empty_wt = mgr.worktree_path_for(repo, "empty-stub")
+    empty_wt.mkdir(parents=True)
+    stub_info = mgr.create_worktree(repo, "empty-stub")
+    assert (stub_info.path / ".git").exists()
+
+    # Non-empty unexpected directory fails closed with WorktreeError
+    dirty_stub = mgr.worktree_path_for(repo, "bad-stub")
+    dirty_stub.mkdir(parents=True)
+    (dirty_stub / "unexpected.txt").write_text("keep me", encoding="utf-8")
+    with pytest.raises(WorktreeError, match="unexpected non-worktree files"):
+        mgr.create_worktree(repo, "bad-stub")
+    assert (dirty_stub / "unexpected.txt").read_text(encoding="utf-8") == "keep me"
+
+
+def test_concurrent_worktree_creation_is_thread_safe(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _init_repo(repo)
+
+    mgr = GitWorktreeManager()
+    integration = mgr.ensure_integration_branch(repo)
+    task_ids = ["c1", "c2", "c3", "c4", "c1", "c2"]
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+        results = list(
+            pool.map(lambda tid: mgr.create_worktree(repo, tid, base_branch=integration), task_ids)
+        )
+
+    assert len(results) == len(task_ids)
+    for tid, info in zip(task_ids, results, strict=True):
+        assert info.branch_name == f"frontman/task-{tid}"
+        assert (info.path / ".git").exists()
+

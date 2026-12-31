@@ -46,6 +46,19 @@ class GitWorktreeManager:
             raise WorktreeError(f"git {' '.join(args)} failed: {proc.stderr.strip()}")
         return proc
 
+    def _branch_exists(self, repo_root: Path, branch: str) -> bool:
+        proc = subprocess.run(
+            ["git", "show-ref", "--verify", "--quiet", f"refs/heads/{branch}"],
+            cwd=str(repo_root),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            shell=False,
+            check=False,
+        )
+        return proc.returncode == 0
+
     def worktree_path_for(self, repo_root: Path, task_id: str) -> Path:
         return (repo_root / ".worktrees" / f"task-{task_id}").resolve()
 
@@ -58,12 +71,28 @@ class GitWorktreeManager:
         wt_path = self.worktree_path_for(repo_root, task_id)
         branch = self.branch_name_for(task_id)
         with _get_repo_lock(repo_root):
+            self._run_git(repo_root, ["worktree", "prune"])
+            registered_paths = {info.path.resolve() for info in self.list_worktrees(repo_root)}
+            is_registered = wt_path.resolve() in registered_paths
+
             if wt_path.exists():
-                return self.inspect_worktree(repo_root, task_id)
+                if not wt_path.is_dir():
+                    raise WorktreeError(f"Worktree path exists and is not a directory: {wt_path}")
+                if is_registered and (wt_path / ".git").exists():
+                    return self.inspect_worktree(repo_root, task_id)
+                if any(wt_path.iterdir()):
+                    raise WorktreeError(
+                        f"Worktree path '{wt_path}' exists with unexpected non-worktree files."
+                    )
+                wt_path.rmdir()
+
             wt_path.parent.mkdir(parents=True, exist_ok=True)
-            self._run_git(
-                repo_root, ["worktree", "add", "-b", branch, str(wt_path), base_branch]
-            )
+            if self._branch_exists(repo_root, branch):
+                self._run_git(repo_root, ["worktree", "add", str(wt_path), branch])
+            else:
+                self._run_git(
+                    repo_root, ["worktree", "add", "-b", branch, str(wt_path), base_branch]
+                )
             return self.inspect_worktree(repo_root, task_id)
 
     def inspect_worktree(self, repo_root: Path, task_id: str) -> WorktreeInfo:
