@@ -52,11 +52,18 @@ def _emit(value: Any) -> None:
     typer.echo(json.dumps(value, indent=2, sort_keys=True, default=str))
 
 
-def _project_id(value: str) -> uuid.UUID:
+def _project_id(value: str, *, param_hint: str = "PROJECT") -> uuid.UUID:
     try:
         return uuid.UUID(value)
     except ValueError as exc:
-        raise typer.BadParameter("must be a valid UUID") from exc
+        raise typer.BadParameter("must be a valid UUID", param_hint=param_hint) from exc
+
+
+def _require_non_empty(value: str, *, param_hint: str) -> str:
+    stripped = value.strip()
+    if not stripped:
+        raise typer.BadParameter("must not be empty", param_hint=param_hint)
+    return stripped
 
 
 @contextmanager
@@ -95,17 +102,18 @@ def doctor() -> None:
 
 @app.command("init")
 def init(
-    name: str = typer.Argument(..., min_length=1, help="Project name"),
+    name: str = typer.Argument(..., help="Project name"),
     repo_path: Path = _REPO_OPTION,
     token_budget: int = typer.Option(100_000, "--budget", min=1, help="Project token budget"),
 ) -> None:
     """Register a repository as a FRONTMAN project."""
+    clean_name = _require_non_empty(name, param_hint="NAME")
     if not repo_path.exists() or not repo_path.is_dir():
         raise typer.BadParameter(
             "repository path must be an existing directory", param_hint="--repo"
         )
     with _factory() as factory:
-        _emit(factory.create_project(name, repo_path, token_budget))
+        _emit(factory.create_project(clean_name, repo_path, token_budget))
 
 
 @app.command("list")
@@ -126,12 +134,13 @@ def inspect(project: str = typer.Argument(..., help="Project UUID")) -> None:
 @app.command("submit")
 def submit(
     project: str = typer.Argument(..., help="Project UUID"),
-    idea: str = typer.Argument(..., min_length=1, help="Idea to submit"),
+    idea: str = typer.Argument(..., help="Idea to submit"),
 ) -> None:
     """Submit an idea to a project workflow."""
     project_id = _project_id(project)
+    clean_idea = _require_non_empty(idea, param_hint="IDEA")
     with _factory() as factory:
-        _emit(asyncio.run(factory.submit_idea(project_id, idea)))
+        _emit(asyncio.run(factory.submit_idea(project_id, clean_idea)))
 
 
 @app.command("run")
@@ -148,7 +157,7 @@ def approve(
     feedback: str | None = typer.Option(None, "--feedback", help="Optional review feedback"),
 ) -> None:
     """Approve a pending human approval gate."""
-    parsed_gate_id = _project_id(gate_id)
+    parsed_gate_id = _project_id(gate_id, param_hint="GATE_ID")
     with _factory() as factory:
         _emit(factory.resolve_approval(parsed_gate_id, approved=True, feedback=feedback))
 
@@ -156,12 +165,13 @@ def approve(
 @app.command("reject")
 def reject(
     gate_id: str = typer.Argument(..., help="Approval gate UUID"),
-    feedback: str = typer.Option(..., "--feedback", min_length=1, help="Reason for rejection"),
+    feedback: str = typer.Option(..., "--feedback", help="Reason for rejection"),
 ) -> None:
     """Reject a pending human approval gate with feedback."""
-    parsed_gate_id = _project_id(gate_id)
+    parsed_gate_id = _project_id(gate_id, param_hint="GATE_ID")
+    clean_feedback = _require_non_empty(feedback, param_hint="--feedback")
     with _factory() as factory:
-        _emit(factory.resolve_approval(parsed_gate_id, approved=False, feedback=feedback))
+        _emit(factory.resolve_approval(parsed_gate_id, approved=False, feedback=clean_feedback))
 
 
 @app.command("tasks")
