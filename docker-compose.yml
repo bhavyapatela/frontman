@@ -1,0 +1,21 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: frontman-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-frontman}
+      POSTGRES_USER: ${POSTGRES_USER:-frontman}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-frontman_dev_only}
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - frontman_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-frontman} -d ${POSTGRES_DB:-frontman}"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+volumes:
+  frontman_pgdata:
