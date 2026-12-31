@@ -40,6 +40,13 @@ class VerificationRunner:
 
         if (worktree_path / "ruff.toml").is_file() or "[tool.ruff]" in pyproject_text:
             checks.append(self._run_check("ruff", ["ruff", "check", "."], worktree_path))
+            checks.append(
+                self._run_check(
+                    "ruff_format",
+                    ["ruff", "format", "--check", "."],
+                    worktree_path,
+                )
+            )
         else:
             missing.append("missing_linter")
             checks.append(CheckResult(name="ruff", status="missing"))
