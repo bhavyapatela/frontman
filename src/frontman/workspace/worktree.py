@@ -165,6 +165,35 @@ class GitWorktreeManager:
         head = self._run_git(worktree_path, ["rev-parse", "HEAD"]).stdout.strip()
         return head or None
 
+    def cleanup_merged_worktrees(
+        self, repo_root: Path, target_branch: str = "frontman/integration"
+    ) -> list[str]:
+        self._run_git(repo_root, ["rev-parse", "--verify", target_branch])
+        merged_output = self._run_git(repo_root, ["branch", "--merged", target_branch]).stdout
+        merged_branches = {
+            line.lstrip("*+ ").strip() for line in merged_output.splitlines() if line.strip()
+        }
+
+        repo_resolved = repo_root.resolve()
+        removed: list[str] = []
+        for info in self.list_worktrees(repo_root):
+            if info.path.resolve() == repo_resolved:
+                continue
+            if not info.branch_name.startswith("frontman/task-"):
+                continue
+            if info.branch_name == target_branch:
+                continue
+            if info.branch_name not in merged_branches:
+                continue
+            if info.is_dirty:
+                continue
+
+            self._run_git(repo_root, ["worktree", "remove", str(info.path)])
+            self._run_git(repo_root, ["branch", "-d", info.branch_name])
+            removed.append(info.branch_name)
+
+        return removed
+
     def ensure_integration_branch(
         self,
         repo_root: Path,
