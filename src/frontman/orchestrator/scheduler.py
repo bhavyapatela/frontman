@@ -1,4 +1,5 @@
 import asyncio
+import json
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
@@ -7,17 +8,29 @@ from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session, sessionmaker
 
 from frontman.agents.context import ContextManager
-from frontman.agents.contracts import ArtifactReference, ArtifactType
+from frontman.agents.contracts import (
+    AcceptanceCriterion,
+    AgentContext,
+    AgentStatus,
+    ArtifactReference,
+    ArtifactType,
+    ImplementerInput,
+    ImplementerOutput,
+    VerificationDecision,
+    VerifierInput,
+    VerifierOutput,
+)
 from frontman.agents.implementer import ImplementerAgent
 from frontman.agents.security_reviewer import SecurityReviewerAgent
 from frontman.agents.verifier import VerifierAgent
 from frontman.db.repositories import ExecutionLogRepository, TaskRepository
 from frontman.db.session import session_scope
-from frontman.orchestrator.approvals import ApprovalManager
+from frontman.orchestrator.approvals import ApprovalManager, GateType
 from frontman.orchestrator.artifacts import ArtifactService
-from frontman.orchestrator.claiming import transition_task_status
+from frontman.orchestrator.claiming import fail_task, transition_task_status
 from frontman.orchestrator.integrator import IntegrationCoordinator
-from frontman.security.audit import SecurityAuditService
+from frontman.security.audit import AuditSeverity, SecurityAuditService
+from frontman.workspace.runner import ApprovalRequiredError
 from frontman.workspace.worktree import GitWorktreeManager, WorktreeInfo
 
 
@@ -162,3 +175,149 @@ class TaskScheduler:
                 },
             )
         return wt_info
+
+    def _build_task_context(self, task: _TaskSnapshot) -> AgentContext:
+        with session_scope(self._session_factory) as session:
+            refs = self._collect_artifact_refs(session, task.project_id)
+        return AgentContext(
+            project_id=task.project_id,
+            task_id=task.id,
+            artifact_refs=refs,
+            provenance=f"scheduler:{task.id}",
+        )
+
+    async def _run_implementer(
+        self,
+        task: _TaskSnapshot,
+        wt_info: WorktreeInfo,
+        context: AgentContext,
+    ) -> ImplementerOutput:
+        criteria = [AcceptanceCriterion(id="ac-1", description=task.acceptance_criteria)]
+        impl_out = await self._implementer.run(
+            ImplementerInput(
+                context=context,
+                instructions=f"{task.title}\n\n{task.description}",
+                task_id=task.id,
+                worktree_path=str(wt_info.path),
+                acceptance_criteria=criteria,
+            )
+        )
+        if impl_out.status == AgentStatus.SUCCEEDED and impl_out.commit_sha is None:
+            inspected = await asyncio.to_thread(
+                self._worktree_mgr.inspect_worktree,
+                wt_info.path.parent.parent,
+                str(task.id),
+            )
+            if inspected.is_dirty:
+                await asyncio.to_thread(
+                    self._worktree_mgr.commit_changes,
+                    wt_info.path,
+                    f"feat(task-{task.id}): {task.title[:60]}",
+                )
+        return impl_out
+
+    def _escalate_high_risk(
+        self,
+        task: _TaskSnapshot,
+        *,
+        reason: str,
+    ) -> uuid.UUID:
+        with session_scope(self._session_factory) as session:
+            gate = self._approval_manager.ensure_pending_gate(
+                session,
+                project_id=task.project_id,
+                gate_type=GateType.HIGH_RISK,
+                task_id=task.id,
+            )
+            transition_task_status(
+                session,
+                task.id,
+                to_status="blocked",
+                clear_claim=True,
+            )
+            self._log_repo.append(
+                session,
+                project_id=task.project_id,
+                task_id=task.id,
+                agent_role="scheduler",
+                action="high_risk_escalated",
+                status="blocked",
+                details={"gate_id": str(gate.id), "reason": reason},
+            )
+            if self._audit_service is not None:
+                self._audit_service.record_event(
+                    event_type="high_risk_finding",
+                    decision="require_approval",
+                    reason=reason,
+                    actor="scheduler",
+                    severity=AuditSeverity.HIGH,
+                    project_id=task.project_id,
+                    task_id=task.id,
+                    details={"gate_id": str(gate.id)},
+                    session=session,
+                )
+            return gate.id
+
+    async def _run_independent_verification(
+        self,
+        task: _TaskSnapshot,
+        wt_info: WorktreeInfo,
+        context: AgentContext,
+        *,
+        changed_files: list[str],
+        high_risk_approved: bool,
+    ) -> tuple[VerifierOutput | None, _TaskStepResult | None]:
+        criteria = [AcceptanceCriterion(id="ac-1", description=task.acceptance_criteria)]
+        try:
+            verify_out = await self._verifier.run(
+                VerifierInput(
+                    context=context,
+                    instructions=f"Independently verify task '{task.title}'.",
+                    task_id=task.id,
+                    worktree_path=str(wt_info.path),
+                    acceptance_criteria=criteria,
+                    changed_files=changed_files,
+                )
+            )
+        except ApprovalRequiredError as exc:
+            reason = f"Verification command requires approval: {exc}"
+            if not high_risk_approved:
+                gate_id = self._escalate_high_risk(task, reason=reason)
+                return None, _TaskStepResult(
+                    task_id=task.id,
+                    final_status="blocked",
+                    high_risk_gate_id=gate_id,
+                    high_risk_reason=reason,
+                )
+            with session_scope(self._session_factory) as session:
+                failed = fail_task(
+                    session,
+                    task.id,
+                    reason,
+                    max_retries=self._max_retries,
+                    log_repo=self._log_repo,
+                )
+                return None, _TaskStepResult(task_id=task.id, final_status=failed.status)
+
+        if self._artifact_service is not None:
+            with session_scope(self._session_factory) as session:
+                self._artifact_service.create_artifact(
+                    session,
+                    project_id=task.project_id,
+                    artifact_type=ArtifactType.VERIFICATION_EVIDENCE,
+                    content=json.dumps(
+                        {
+                            "task_id": str(task.id),
+                            "decision": verify_out.decision.value,
+                            "failed_checks": verify_out.failed_checks,
+                            "findings": [f.model_dump(mode="json") for f in verify_out.findings],
+                            "evidence_refs": [
+                                r.model_dump(mode="json") for r in verify_out.evidence_refs
+                            ],
+                        },
+                        indent=2,
+                        sort_keys=True,
+                    ),
+                    is_approved=verify_out.decision == VerificationDecision.PASS,
+                )
+        return verify_out, None
